@@ -74,6 +74,59 @@ During sprint 3 I connected the chat bot to the Control Tower frontend so the as
 **Tony – <Area>**
 - [file](<GitHub link>) – Description.
 
+Overview & Documentation
+
+README.md – Overview of the simulation engine, architecture, features, and usage instructions.
+
+SIMULATION_API_README.md – Simulator API documentation, endpoints, request and response formats, and integration examples.
+
+SIMULATION_INTEGRATION.md – Technical documentation for integrating the simulator with the existing backend and Control Tower.
+
+*1. Core Simulation Engine*
+
+engine.py – Core simulation engine that evaluates current and proposed architecture configurations without modifying the original topology.
+relationships.py – Builds and manages architecture dependency relationships for simulation analysis.
+scenarios.py – Defines and executes simulation scenarios to evaluate proposed architecture changes.
+demo.py – Command-line demonstration of the simulation workflow, readiness scores, and risk comparisons.
+
+*2. Application Integration & Incremental Scoring*
+
+integration_preview.py – Previews the impact of integrating new applications into an existing enterprise architecture.
+incremental_scoring.py – Calculates incremental readiness scores for proposed architecture changes.
+lightweight.py – Provides a lightweight simulation workflow for evaluating proposed integrations.
+vendor_converter.py – Converts vendor application information into topology nodes compatible with the simulation engine.
+
+*3. JEV Integration & Roadmap Alignment*
+
+jev_integration_preview.py – Integrates JEV analysis into the simulator, constructs proposed enterprise architectures, and compares current and proposed readiness and priority scores.
+priority.py – Shared roadmap priority model used by the simulator integration, keeping readiness and priority calculations separate.
+
+*4. Backend API Integration*
+
+api.py – FastAPI endpoints for simulation scenarios, integration previews, incremental scoring, and JEV-based architecture analysis.
+simulation.ts – Backend service integration connecting the application API to the Python simulation engine.
+index.ts – TypeScript entry point for simulator backend integration.
+
+*5. Performance Benchmarking*
+
+benchmark_simulation.py – Benchmarks simulation execution performance.
+benchmark_full_scoring.py – Measures full scoring performance for architecture evaluation.
+benchmark_concurrent.py – Evaluates simulation performance under concurrent execution.
+
+6. Unit & Regression Testing
+
+test_engine.py – Tests core simulation engine behavior and architecture evaluation.
+test_relationships.py – Tests architecture dependency relationships.
+test_scenarios.py – Tests simulation scenario execution.
+test_incremental_scoring.py – Validates incremental readiness score calculations.
+test_integration_preview.py – Tests proposed application integration and architecture preview behavior.
+test_lightweight_simulation.py – Tests the lightweight simulation workflow.
+test_vendor_converter.py – Validates vendor application conversion into topology nodes.
+test_api.py – Tests simulator API endpoints and response handling.
+test_jev_api.py – Tests JEV-related API functionality.
+test_jev_integration_preview.py – Tests JEV integration, readiness calculations, priority calculations, and proposed architecture generation.
+requirements.txt – Dependencies required for running the simulator test suite.
+
 **Peter – <Area>**
 - [file](<GitHub link>) – Description.
 
