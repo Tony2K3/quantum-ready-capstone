@@ -33,6 +33,10 @@ class ApplicationPriority(BaseModel):
             "Produced by the priority scoring engine."
         )
     )
+    dimension_scores: dict[str, float] = Field(
+        default_factory=dict,
+        description="Normalized JEV dimension scores (0-1)."
+    )
     key_factors: list[str] = Field(
         description=(
             "The specific field values and findings that drove this priority. "

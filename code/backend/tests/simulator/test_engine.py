@@ -195,3 +195,42 @@ def test_reusable_engine_preserves_original(topology, rubric):
     )
 
     assert topology == original
+
+# TC13: PQC hardening must include both hybrid algorithms
+def test_pqc_hardening_existing_mlkem(topology, rubric):
+    node = get_node(topology, "edge-gw-01")
+
+    tls = next(
+        protocol
+        for protocol in node.network.protocols
+        if protocol.name.lower() == "tls"
+    )
+
+    # Simulate a node that already has ML-KEM but lacks X25519.
+    tls.key_exchange = ["ML-KEM-768"]
+
+    result = simulate_pqc_hardening(
+        topology,
+        rubric,
+        "edge-gw-01",
+    )
+
+    proposed_node = get_node(
+        result.proposed_topology,
+        "edge-gw-01",
+    )
+
+    proposed_tls = next(
+        protocol
+        for protocol in proposed_node.network.protocols
+        if protocol.name.lower() == "tls"
+    )
+
+    assert proposed_tls.version == "1.3"
+    assert proposed_tls.key_exchange == [
+        "X25519",
+        "ML-KEM-768",
+    ]
+
+    # The original topology must remain unchanged.
+    assert tls.key_exchange == ["ML-KEM-768"]

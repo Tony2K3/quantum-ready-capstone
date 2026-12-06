@@ -113,23 +113,30 @@ def apply_pqc_hardening(node) -> None:
     # Network
     # ---------------------------------------------------------
 
+    # for protocol in node.network.protocols:
+
+    #     if protocol.name.lower() == "tls":
+
+    #         protocol.version = "1.3"
+
+    #         has_ml_kem = any(
+    #             "ML-KEM" in item.upper()
+    #             for item in protocol.key_exchange
+    #         )
+
+    #         if not has_ml_kem:
+    #             protocol.key_exchange = [
+    #                 "X25519",
+    #                 "ML-KEM-768",
+    #             ]
+            # Network
     for protocol in node.network.protocols:
-
         if protocol.name.lower() == "tls":
-
             protocol.version = "1.3"
-
-            has_ml_kem = any(
-                "ML-KEM" in item.upper()
-                for item in protocol.key_exchange
-            )
-
-            if not has_ml_kem:
-                protocol.key_exchange = [
-                    "X25519",
-                    "ML-KEM-768",
-                ]
-
+            protocol.key_exchange = [
+                "X25519",
+                "ML-KEM-768",
+            ]
     # ---------------------------------------------------------
     # Compute
     # ---------------------------------------------------------
