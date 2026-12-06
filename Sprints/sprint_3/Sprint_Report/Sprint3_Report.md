@@ -104,7 +104,7 @@ During sprint 3 I connected the chat bot to the Control Tower frontend so the as
 - [AssessmentAssistant.tsx](https://github.com/Tony2K3/quantum-ready-capstone/blob/main/code/backend/russell%20sprint%203/3-chat-frontend-integration/web/components/app/AssessmentAssistant.tsx) – Live assistant UI: chat history, suggested questions, reopening expired chats, and "Looked up..." tool lines.
 - [page.tsx](https://github.com/Tony2K3/quantum-ready-capstone/blob/main/code/backend/russell%20sprint%203/3-chat-frontend-integration/web/app/dashboard/assessment/page.tsx) – Shows the assistant only to roles with `ai:invoke`.
 
-*4. End-to-end testing (with Tony)*
+*4. End-to-end testing 
 - [DOCS.md](https://github.com/Tony2K3/quantum-ready-capstone/blob/main/code/backend/russell%20sprint%203/4-e2e-testing/DOCS.md) – The 56 new tests, where they go in the repo, and the AWS (Floci) CI alignment.
 - [ai-chat.e2e.test.ts](https://github.com/Tony2K3/quantum-ready-capstone/blob/main/code/backend/russell%20sprint%203/4-e2e-testing/cross-service/ai-chat.e2e.test.ts) – Cross-service tests: real apps/api, real decision-cortex process, and the web chat proxy.
 - [stack.ts](https://github.com/Tony2K3/quantum-ready-capstone/blob/main/code/backend/russell%20sprint%203/4-e2e-testing/cross-service/support/stack.ts) – Starts and tears down the full service stack for the E2E suite.
