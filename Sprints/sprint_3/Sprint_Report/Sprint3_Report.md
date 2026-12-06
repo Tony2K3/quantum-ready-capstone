@@ -11,7 +11,10 @@
 ## What's New (User Facing)
 
 **Tony – Simulation, Decisioning & Quality (M1)**
-- 
+- Users can simulate the impact of integrating new applications into their existing enterprise architecture.
+- The simulator integrates JEV analysis to compare current and proposed architecture readiness.
+- Users can evaluate proposed changes without modifying their existing architecture.
+- Readiness and priority scores are calculated separately to support consistent decision-making.
 
 **Peter – AI Reasoning & Roadmap Intelligence**
 - 
@@ -25,7 +28,8 @@
 ## Work Summary (Developer Facing)
 
 **Tony:**
-
+During Sprint 3, I completed the simulator integration with JEV and the existing roadmap system ahead of schedule. I implemented the architecture preview workflow, readiness score normalization, and backend API integration while ensuring that readiness calculations do not affect application priority scores.
+I also updated the API documentation, added regression tests, and collaborated with Russell on end-to-end testing. All 74 simulator unit tests passed locally, and I resolved the import formatting issues identified by GitHub Actions.
 **Peter:**
 
 **Russell:**
@@ -35,7 +39,7 @@ During sprint 3 I connected the chat bot to the Control Tower frontend so the as
 ## Unfinished Work
 
 **Tony:**
-- 
+- None for the planned Sprint 3 integration deliverables.
 
 **Peter:**
 - 
@@ -57,7 +61,7 @@ During sprint 3 I connected the chat bot to the Control Tower frontend so the as
 ## Incomplete Issues/User Stories
 
 **Tony:**
-- 
+- None
 
 **Peter:**
 - 
@@ -120,7 +124,10 @@ During sprint 3 I connected the chat bot to the Control Tower frontend so the as
 ### Here's what went well:
 
 **Tony:**
-- 
+- Completed the planned simulator integration ahead of schedule.
+- Successfully integrated JEV analysis with the simulator and roadmap system.
+- Passed all 74 simulator unit tests.
+- Collaborated effectively with Peter and Russell on integration and testing.
 
 **Peter:**
 - 
@@ -131,7 +138,9 @@ During sprint 3 I connected the chat bot to the Control Tower frontend so the as
 ### Here's what we'd like to improve:
 
 **Tony:**
-- 
+- Improve communication between the backend and frontend teams.
+- Run CI checks earlier to catch issues before submitting pull requests.
+- Improve documentation for future development and maintenance. 
 
 **Peter:**
 - 
@@ -143,7 +152,10 @@ During sprint 3 I connected the chat bot to the Control Tower frontend so the as
 ### Here are changes we plan to implement in the next sprint:
 
 **Tony:**
-- 
+- Improve simulator performance and reliability.
+- Expand regression test coverage and strengthen error handling.
+- Refine the simulation workflow based on client feedback.
+- Maintain and improve the existing integration as new features are introduced.
 
 **Peter:**
 - 
