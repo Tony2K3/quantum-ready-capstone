@@ -1,0 +1,203 @@
+From 42c6437e576540dd6ed4914576511bb4b7ee902f Mon Sep 17 00:00:00 2001
+From: russell habib <russell.p.habib@gmail.com>
+Date: Sat, 5 Dec 2026 13:30:37 -0800
+Subject: [PATCH] Show users their past chats in the assistant
+
+Chats were stored per user but the UI only resumed the latest *active* one,
+and a chat expires after 24h idle, so returning users saw an empty chat.
+The assistant now lists every chat (active, closed or expired), opens the
+most recent on load whatever its status, opens any chat on click, and
+reopens an expired chat when the user sends to it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../components/app/AssessmentAssistant.tsx    | 109 ++++++++++++++++--
+ 1 file changed, 100 insertions(+), 9 deletions(-)
+
+diff --git a/apps/web/components/app/AssessmentAssistant.tsx b/apps/web/components/app/AssessmentAssistant.tsx
+index a19def4..8a6add9 100644
+--- a/apps/web/components/app/AssessmentAssistant.tsx
++++ b/apps/web/components/app/AssessmentAssistant.tsx
+@@ -6,12 +6,21 @@ import { ChatIcon, SendIcon } from "@/components/icons";
+ import { Badge } from "@/components/ui/Badge";
+ import { Panel } from "@/components/ui/Panel";
+ import { ApiError } from "@/lib/api";
+-import { createChat, getChat, listChats, reopenChat, sendChatMessage, type ChatMessage } from "@/lib/chat";
++import {
++  createChat,
++  getChat,
++  listChats,
++  reopenChat,
++  sendChatMessage,
++  type ChatMessage,
++  type ChatSession,
++} from "@/lib/chat";
+ 
+ // The integrated assistant on the Assessment page, drawn as a terminal-style
+ // HUD console. Talks to apps/decision-cortex through app/api/chat, which
+-// forwards the user's session JWT; chats are stored per user, so the most
+-// recent active one is picked back up on the next visit.
++// forwards the user's session JWT. Chats are stored per user and kept after
++// they idle out, so every past chat is listed and can be opened again; sending
++// to an expired one reopens it.
+ 
+ const SUGGESTED_QUESTIONS = [
+   "Where is our highest exposure?",
+@@ -27,6 +36,17 @@ function toLines(messages: ChatMessage[]): Line[] {
+     .map((m) => ({ key: String(m.id), role: m.role, content: m.content }));
+ }
+ 
++function chatAge(seconds: number, now = Date.now()): string {
++  const minutes = Math.floor((now - seconds * 1000) / 60_000);
++  if (minutes < 1) return "Just now";
++  if (minutes < 60) return `${minutes} min ago`;
++  const hours = Math.floor(minutes / 60);
++  if (hours < 24) return `${hours} h ago`;
++  const days = Math.floor(hours / 24);
++  if (days < 7) return days === 1 ? "Yesterday" : `${days} days ago`;
++  return new Date(seconds * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short" });
++}
++
+ function describe(error: unknown): string {
+   if (error instanceof ApiError) {
+     if (error.status === 401) return "Your session has ended. Sign in again to keep chatting.";
+@@ -37,6 +57,8 @@ function describe(error: unknown): string {
+ 
+ export function AssessmentAssistant({ enabled = true }: { enabled?: boolean }) {
+   const [chatId, setChatId] = useState<string | null>(null);
++  const [history, setHistory] = useState<ChatSession[]>([]);
++  const [opening, setOpening] = useState<string | null>(null);
+   const [lines, setLines] = useState<Line[]>([]);
+   const [draft, setDraft] = useState("");
+   const [loading, setLoading] = useState(enabled);
+@@ -50,14 +72,25 @@ export function AssessmentAssistant({ enabled = true }: { enabled?: boolean }) {
+     if (err instanceof ApiError && err.status === 401) setSignedOut(true);
+   }, []);
+ 
+-  // Resume the most recent active chat.
++  const refreshHistory = useCallback(async () => {
++    try {
++      setHistory(await listChats());
++    } catch {
++      // The list is a convenience; the open chat keeps working without it.
++    }
++  }, []);
++
++  // Load every past chat and reopen the most recent one, whatever its status.
+   useEffect(() => {
+     if (!enabled) return;
+     let cancelled = false;
+     (async () => {
+       try {
+-        const [latest] = await listChats("active");
+-        if (!latest || cancelled) return;
++        const chats = await listChats();
++        if (cancelled) return;
++        setHistory(chats);
++        const [latest] = chats;
++        if (!latest) return;
+         const chat = await getChat(latest.id);
+         if (cancelled) return;
+         setChatId(chat.id);
+@@ -108,6 +141,7 @@ export function AssessmentAssistant({ enabled = true }: { enabled?: boolean }) {
+           }
+         }
+         const reply = turn;
++        void refreshHistory();
+         setLines((prev) => [
+           ...prev.filter((line) => line.key !== tempKey),
+           { key: String(reply.user.id), role: "user", content: reply.user.content },
+@@ -131,7 +165,27 @@ export function AssessmentAssistant({ enabled = true }: { enabled?: boolean }) {
+         setSending(false);
+       }
+     },
+-    [chatId, enabled, fail, sending, signedOut],
++    [chatId, enabled, fail, refreshHistory, sending, signedOut],
++  );
++
++  const openChat = useCallback(
++    async (id: string) => {
++      if (id === chatId || sending) return;
++      setOpening(id);
++      setError(null);
++      try {
++        const chat = await getChat(id);
++        setChatId(chat.id);
++        setLines(toLines(chat.messages));
++      } catch (err) {
++        fail(err);
++        // It may have been deleted elsewhere.
++        void refreshHistory();
++      } finally {
++        setOpening(null);
++      }
++    },
++    [chatId, fail, refreshHistory, sending],
+   );
+ 
+   function onSubmit(event: FormEvent) {
+@@ -145,7 +199,8 @@ export function AssessmentAssistant({ enabled = true }: { enabled?: boolean }) {
+     setError(null);
+   }
+ 
+-  const disabled = !enabled || loading || sending || signedOut;
++  const disabled = !enabled || loading || sending || signedOut || opening !== null;
++  const current = history.find((chat) => chat.id === chatId);
+   const status = !enabled ? "AI · NO ACCESS" : sending ? "AI · THINKING" : "AI · ONLINE";
+ 
+   return (
+@@ -176,7 +231,12 @@ export function AssessmentAssistant({ enabled = true }: { enabled?: boolean }) {
+               <span className="size-2 rounded-full bg-warn/70" />
+               <span className="size-2 rounded-full bg-good/70" />
+             </span>
+-            <span className="hud-label">qt-assistant · {chatId ? "session" : "new session"}</span>
++            <span className="hud-label min-w-0 truncate">
++              qt-assistant · {current ? current.title : chatId ? "session" : "new session"}
++            </span>
++            {current && current.status !== "active" && (
++              <span className="hud-label ml-auto shrink-0 text-fg-subtle">Reopens when you send</span>
++            )}
+           </div>
+ 
+           <div
+@@ -270,6 +330,37 @@ export function AssessmentAssistant({ enabled = true }: { enabled?: boolean }) {
+         </div>
+ 
+         <div>
++          {enabled && history.length > 0 && (
++            <div className="mb-6">
++              <h3 className="hud-label text-fg-muted">Your chats</h3>
++              <ul className="mt-3 max-h-64 space-y-1.5 overflow-y-auto pr-1">
++                {history.map((chat) => {
++                  const active = chat.id === chatId;
++                  return (
++                    <li key={chat.id}>
++                      <button
++                        type="button"
++                        onClick={() => void openChat(chat.id)}
++                        disabled={sending || opening !== null}
++                        aria-current={active ? "true" : undefined}
++                        className={`flex w-full flex-col rounded-control px-3 py-2 text-left ring-1 ring-inset disabled:cursor-not-allowed ${
++                          active
++                            ? "bg-accent/[0.08] text-fg ring-accent/40"
++                            : "bg-white/[0.03] text-fg-muted ring-line hover:bg-accent/[0.06] hover:text-fg"
++                        }`}
++                      >
++                        <span className="truncate">{chat.title}</span>
++                        <span className="font-mono text-caption text-fg-subtle">
++                          {opening === chat.id ? "Opening…" : chatAge(chat.last_active_at)}
++                        </span>
++                      </button>
++                    </li>
++                  );
++                })}
++              </ul>
++            </div>
++          )}
++
+           <h3 className="hud-label text-fg-muted">Suggested questions</h3>
+           <ul className="mt-3 space-y-2">
+             {SUGGESTED_QUESTIONS.map((question) => (
+-- 
+2.47.1.windows.2
+

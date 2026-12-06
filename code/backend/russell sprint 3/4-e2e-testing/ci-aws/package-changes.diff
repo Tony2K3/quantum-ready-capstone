@@ -1,0 +1,67 @@
+diff --git a/apps/web/package.json b/apps/web/package.json
+index a79227c..c1d6c1e 100644
+--- a/apps/web/package.json
++++ b/apps/web/package.json
+@@ -8,7 +8,7 @@
+     "start": "next start",
+     "lint": "next lint",
+     "typecheck": "tsc --noEmit",
+-    "test": "echo \"(web) no tests yet\" && exit 0"
++    "test": "vitest run"
+   },
+   "dependencies": {
+     "next": "^14.2.5",
+@@ -23,7 +23,8 @@
+     "eslint-config-next": "^14.2.5",
+     "postcss": "^8.4.31",
+     "tailwindcss": "^4.3.3",
+-    "typescript": "^5.5.4"
++    "typescript": "^5.5.4",
++    "vitest": "^2.1.9"
+   },
+   "optionalDependencies": {
+     "lightningcss-linux-x64-gnu": "^1.32.0",
+diff --git a/package-lock.json b/package-lock.json
+index 471aeb1..3c4325a 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -14,7 +14,8 @@
+       ],
+       "devDependencies": {
+         "drizzle-orm": "^0.45.3",
+-        "typescript": "^5.5.4"
++        "typescript": "^5.5.4",
++        "vitest": "^2.1.9"
+       }
+     },
+     "apps/api": {
+@@ -58,7 +59,8 @@
+         "eslint-config-next": "^14.2.5",
+         "postcss": "^8.4.31",
+         "tailwindcss": "^4.3.3",
+-        "typescript": "^5.5.4"
++        "typescript": "^5.5.4",
++        "vitest": "^2.1.9"
+       },
+       "optionalDependencies": {
+         "lightningcss-darwin-arm64": "^1.32.0",
+diff --git a/package.json b/package.json
+index ba6edf8..39ebc83 100644
+--- a/package.json
++++ b/package.json
+@@ -11,10 +11,13 @@
+     "lint": "npm run lint --workspaces --if-present",
+     "typecheck": "npm run typecheck --workspaces --if-present",
+     "test": "npm run test --workspaces --if-present",
+-    "build": "npm run build --workspaces --if-present"
++    "build": "npm run build --workspaces --if-present",
++    "test:e2e": "vitest run --config e2e/vitest.config.ts",
++    "typecheck:e2e": "tsc -p e2e/tsconfig.json"
+   },
+   "devDependencies": {
+     "drizzle-orm": "^0.45.3",
+-    "typescript": "^5.5.4"
++    "typescript": "^5.5.4",
++    "vitest": "^2.1.9"
+   }
+ }
