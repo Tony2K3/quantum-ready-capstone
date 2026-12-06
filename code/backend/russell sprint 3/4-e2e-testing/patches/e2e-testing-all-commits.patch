@@ -1,0 +1,1875 @@
+From a3525b8a8b26993296dd3839a3d3daee7f94ad2d Mon Sep 17 00:00:00 2001
+From: russell habib <russell.p.habib@gmail.com>
+Date: Sat, 5 Dec 2026 14:50:18 -0800
+Subject: [PATCH 1/2] Add end-to-end tests for the AI features and Control
+ Tower integration
+
+- e2e/: a cross-service suite that runs the real apps/api (Postgres), the
+  real decision-cortex process and apps/web's chat proxy handler. It covers
+  sign-in to chat to MCP connector replies, role access, chat privacy,
+  revoked and forged sessions, CSRF and route guards, error envelopes and
+  outages. It skips with a message when DATABASE_URL or Python is missing.
+- decision-cortex: tests that drive the MCP server over stdio (including
+  the roadmap generator's Application schema contract) and the chat backend
+  as a running process (production auth fails closed at startup), plus a
+  deterministic tool-calling LLM for both.
+- apps/web: vitest with tests for roadmap prioritization, the roadmap plan
+  data, the simulator model and its exported report.
+- CI: a new e2e job with a Postgres service.
+---
+ .github/workflows/ci.yml                      |  48 +++
+ .../decision-cortex/tests/e2e/scripted_llm.py |  75 +++++
+ .../tests/e2e/test_chat_process.py            | 286 ++++++++++++++++++
+ .../tests/e2e/test_mcp_stdio.py               | 159 ++++++++++
+ apps/web/package.json                         |   5 +-
+ apps/web/test/roadmap.test.ts                 | 106 +++++++
+ apps/web/test/simulator.test.ts               | 133 ++++++++
+ apps/web/vitest.config.ts                     |  13 +
+ e2e/README.md                                 |  87 ++++++
+ e2e/ai-chat.e2e.test.ts                       | 256 ++++++++++++++++
+ e2e/support/stack.ts                          | 215 +++++++++++++
+ e2e/tsconfig.json                             |  18 ++
+ e2e/vitest.config.ts                          |  19 ++
+ package-lock.json                             |   6 +-
+ package.json                                  |   7 +-
+ 15 files changed, 1427 insertions(+), 6 deletions(-)
+ create mode 100644 apps/decision-cortex/tests/e2e/scripted_llm.py
+ create mode 100644 apps/decision-cortex/tests/e2e/test_chat_process.py
+ create mode 100644 apps/decision-cortex/tests/e2e/test_mcp_stdio.py
+ create mode 100644 apps/web/test/roadmap.test.ts
+ create mode 100644 apps/web/test/simulator.test.ts
+ create mode 100644 apps/web/vitest.config.ts
+ create mode 100644 e2e/README.md
+ create mode 100644 e2e/ai-chat.e2e.test.ts
+ create mode 100644 e2e/support/stack.ts
+ create mode 100644 e2e/tsconfig.json
+ create mode 100644 e2e/vitest.config.ts
+
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 148eac6..a2f09c5 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -65,3 +65,51 @@ jobs:
+ 
+       - name: Test (pytest)
+         run: pytest
++
++  e2e:
++    name: End-to-end (apps/web proxy + apps/api + decision-cortex)
++    runs-on: ubuntu-latest
++    services:
++      postgres:
++        image: postgres:16-alpine
++        env:
++          POSTGRES_DB: quantinnel_e2e
++          POSTGRES_USER: quantinnel
++          POSTGRES_PASSWORD: ci-only-password
++        ports: ['5432:5432']
++        options: >-
++          --health-cmd "pg_isready -U quantinnel -d quantinnel_e2e"
++          --health-interval 5s --health-timeout 5s --health-retries 10
++    env:
++      DATABASE_URL: postgresql://quantinnel:ci-only-password@127.0.0.1:5432/quantinnel_e2e
++    steps:
++      - uses: actions/checkout@v4
++
++      - uses: actions/setup-node@v4
++        with:
++          node-version: '20'
++          cache: 'npm'
++
++      - uses: actions/setup-python@v5
++        with:
++          python-version: '3.11'
++          cache: 'pip'
++          cache-dependency-path: apps/decision-cortex/requirements.txt
++
++      - name: Install dependencies
++        run: |
++          npm ci
++          pip install -r apps/decision-cortex/requirements.txt
++
++      - name: Migrate and seed the database
++        run: |
++          npm run db:migrate --workspace=apps/api
++          npm run db:seed --workspace=apps/api
++
++      - name: Typecheck the e2e suite
++        run: npm run typecheck:e2e
++
++      - name: End-to-end tests
++        env:
++          E2E_PYTHON: python
++        run: npm run test:e2e
+diff --git a/apps/decision-cortex/tests/e2e/scripted_llm.py b/apps/decision-cortex/tests/e2e/scripted_llm.py
+new file mode 100644
+index 0000000..4b9de80
+--- /dev/null
++++ b/apps/decision-cortex/tests/e2e/scripted_llm.py
+@@ -0,0 +1,75 @@
++"""A deterministic, tool-using stand-in for a real model, for end-to-end tests.
++
++The cross-service suite (`e2e/` at the repo root) starts the real chat
++backend as a separate process with
++
++    CHAT_LLM_PROVIDER=tests.e2e.scripted_llm:ScriptedToolProvider
++
++so a chat turn goes through the real tool loop and the real MCP connector
++tools without an API key or network. It behaves like a model that always
++looks things up before answering:
++
++  - "depend..."     -> fetch_edges(edge_type="depends_on")
++  - "health/status" -> health_check()
++  - anything else   -> fetch_applications()
++
++and, once the tool result is back, answers from that result, so a test can
++check the reply carries data that could only have come from the connectors.
++"""
++from __future__ import annotations
++
++import json
++
++from src.chat.llm.base import LLMProvider, ToolCall, Turn
++
++
++def _last_user_message(messages: list[dict]) -> str:
++    return next((str(m["content"]) for m in reversed(messages) if m["role"] == "user"), "")
++
++
++def _pick_tool(question: str) -> tuple[str, dict]:
++    q = question.lower()
++    if "depend" in q:
++        return "fetch_edges", {"edge_type": "depends_on"}
++    if "health" in q or "status" in q:
++        return "health_check", {}
++    return "fetch_applications", {}
++
++
++def _answer_from(name: str, content: str, is_error: bool) -> str:
++    if is_error:
++        return f"I could not reach the connectors ({name} failed): {content[:200]}"
++    try:
++        data = json.loads(content)
++    except ValueError:
++        return f"{name} returned something I could not read."
++    if name == "fetch_applications":
++        apps = data.get("applications", [])
++        names = ", ".join(sorted(a["name"] for a in apps))
++        return f"You have {len(apps)} applications: {names}."
++    if name == "fetch_edges":
++        return f"There are {len(data.get('edges', []))} dependencies between applications."
++    if name == "health_check":
++        return "Connector health: " + json.dumps(data, sort_keys=True)
++    return f"{name}: {content[:200]}"
++
++
++class ScriptedToolProvider(LLMProvider):
++    supports_tools = True
++
++    def __init__(self, **_: object) -> None:
++        pass
++
++    def complete(self, messages: list[dict], max_tokens: int) -> str:
++        # Used for running summaries, and when no tools are offered.
++        return f"(scripted) {_last_user_message(messages)[:200]}"
++
++    def complete_turn(self, messages: list[dict], max_tokens: int, tools: list[dict]) -> Turn:
++        last = messages[-1] if messages else {}
++        if last.get("role") == "tool":
++            return Turn(text=_answer_from(last["name"], last["content"], bool(last.get("is_error"))))
++
++        name, args = _pick_tool(_last_user_message(messages))
++        if name not in {t["name"] for t in tools}:
++            return Turn(text=f"(scripted) {name} is not available to me.")
++        return Turn(tool_calls=[ToolCall(id="call_1", name=name, arguments=args)])
+diff --git a/apps/decision-cortex/tests/e2e/test_chat_process.py b/apps/decision-cortex/tests/e2e/test_chat_process.py
+new file mode 100644
+index 0000000..9914e7c
+--- /dev/null
++++ b/apps/decision-cortex/tests/e2e/test_chat_process.py
+@@ -0,0 +1,286 @@
++"""The chat backend as a running process, the way apps/web talks to it.
++
++Starts `python -m src.main` on a free port with production-style JWT auth,
++the session check pointed at a stand-in apps/api (`GET /v1/me`), and the
++scripted tool-using model from `scripted_llm.py`. Then drives it over real
++HTTP: auth, the chat lifecycle, and a reply that went through the tool loop
++into the MCP connectors.
++
++What this adds over tests/chat/: the real entry point, env-var config,
++startup checks (fail closed) and uvicorn, rather than objects wired up in the
++test. The full cross-service run against the real apps/api lives in `e2e/` at
++the repo root.
++"""
++from __future__ import annotations
++
++import base64
++import hashlib
++import hmac
++import json
++import os
++import socket
++import subprocess
++import sys
++import threading
++import time
++from collections.abc import Iterator
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from pathlib import Path
++
++import httpx
++import pytest
++
++ROOT = Path(__file__).resolve().parents[2]
++SECRET = "e2e-secret-that-is-at-least-32-characters-long"
++STARTUP_TIMEOUT = 30
++
++
++def b64url(data: bytes) -> str:
++    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
++
++
++def make_jwt(sub: str, secret: str = SECRET, ttl: int = 3600) -> str:
++    """Signed the way apps/api's signSessionJwt signs it."""
++    now = int(time.time())
++    claims = {"sub": sub, "sid": f"ses_{sub}", "jti": f"j_{sub}", "iat": now, "exp": now + ttl}
++    signing_input = b64url(json.dumps({"alg": "HS256", "typ": "JWT"}).encode()) + "." + b64url(
++        json.dumps(claims).encode()
++    )
++    sig = hmac.new(secret.encode(), signing_input.encode(), hashlib.sha256).digest()
++    return f"{signing_input}.{b64url(sig)}"
++
++
++def free_port() -> int:
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        return s.getsockname()[1]
++
++
++# --- a stand-in for apps/api's GET /v1/me ---------------------------------------------
++
++class FakeApi:
++    """Answers /v1/me from `sessions`: token -> (status, body). Unknown tokens are 401."""
++
++    def __init__(self) -> None:
++        self.sessions: dict[str, tuple[int, dict]] = {}
++        self.calls: list[str] = []
++        fake = self
++
++        class Handler(BaseHTTPRequestHandler):
++            def do_GET(self) -> None:
++                cookie = self.headers.get("Cookie", "")
++                token = cookie.removeprefix("qi_session=")
++                fake.calls.append(token)
++                status, body = fake.sessions.get(token, (401, {"error": {"code": "unauthenticated"}}))
++                payload = json.dumps(body).encode() if self.path == "/v1/me" else b"{}"
++                self.send_response(status if self.path == "/v1/me" else 404)
++                self.send_header("Content-Type", "application/json")
++                self.send_header("Content-Length", str(len(payload)))
++                self.end_headers()
++                self.wfile.write(payload)
++
++            def log_message(self, *_: object) -> None:
++                pass
++
++        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
++        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
++        threading.Thread(target=self.server.serve_forever, daemon=True).start()
++
++    def sign_in(self, user_id: str, permissions: list[str] | None = None) -> str:
++        token = make_jwt(user_id)
++        perms = ["ai:invoke"] if permissions is None else permissions
++        self.sessions[token] = (200, {"user": {"id": user_id}, "permissions": perms})
++        return token
++
++    def revoke(self, token: str) -> None:
++        self.sessions.pop(token, None)
++
++    def close(self) -> None:
++        self.server.shutdown()
++
++
++# --- the chat backend process ---------------------------------------------------------
++
++def chat_env(tmp_path: Path, api_url: str, **overrides: str) -> dict[str, str]:
++    env = {k: v for k, v in os.environ.items() if not k.startswith(("CHAT_", "BLUEDOLPHIN_", "LEANIX_"))}
++    env.pop("SESSION_JWT_SECRET", None)
++    env.update({
++        "HOST": "127.0.0.1",
++        "PORT": str(free_port()),
++        "CHAT_ENV": "production",
++        "CHAT_AUTH_PROVIDER": "jwt",
++        "CHAT_AUTH_JWT_SECRET": SECRET,
++        "CHAT_AUTH_API_URL": api_url,
++        "CHAT_DATABASE_URL": f"sqlite:///{(tmp_path / 'chat.db').as_posix()}",
++        "CHAT_LLM_PROVIDER": "tests.e2e.scripted_llm:ScriptedToolProvider",
++        "PYTHONUNBUFFERED": "1",
++    })
++    env.update(overrides)
++    return env
++
++
++def start(env: dict[str, str]) -> subprocess.Popen:
++    return subprocess.Popen(
++        [sys.executable, "-m", "src.main"], cwd=ROOT, env=env,
++        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
++    )
++
++
++def wait_until_healthy(proc: subprocess.Popen, base: str) -> None:
++    deadline = time.monotonic() + STARTUP_TIMEOUT
++    while time.monotonic() < deadline:
++        if proc.poll() is not None:
++            out = proc.stdout.read() if proc.stdout else ""
++            pytest.fail(f"chat backend exited with {proc.returncode} during startup:\n{out}")
++        try:
++            if httpx.get(f"{base}/health", timeout=1).status_code == 200:
++                return
++        except httpx.HTTPError:
++            pass
++        time.sleep(0.2)
++    pytest.fail("chat backend did not become healthy in time")
++
++
++def stop(proc: subprocess.Popen) -> None:
++    if proc.poll() is None:
++        proc.terminate()
++        try:
++            proc.wait(timeout=10)
++        except subprocess.TimeoutExpired:
++            proc.kill()
++
++
++@pytest.fixture(scope="module")
++def api() -> Iterator[FakeApi]:
++    fake = FakeApi()
++    yield fake
++    fake.close()
++
++
++@pytest.fixture(scope="module")
++def chat(api: FakeApi, tmp_path_factory: pytest.TempPathFactory) -> Iterator[httpx.Client]:
++    env = chat_env(tmp_path_factory.mktemp("chat"), api.url)
++    base = f"http://127.0.0.1:{env['PORT']}"
++    proc = start(env)
++    try:
++        wait_until_healthy(proc, base)
++        with httpx.Client(base_url=base, timeout=60) as client:
++            yield client
++    finally:
++        stop(proc)
++
++
++def auth(token: str) -> dict[str, str]:
++    return {"Authorization": f"Bearer {token}"}
++
++
++# --- startup fails closed -------------------------------------------------------------
++
++@pytest.mark.parametrize("overrides", [
++    {"CHAT_AUTH_JWT_SECRET": ""},                                   # no secret
++    {"CHAT_AUTH_JWT_SECRET": "too-short"},                          # weak secret
++    {"CHAT_AUTH_JWT_SECRET": "development-only-session-signing-key-change-me"},  # published dev key
++    {"CHAT_AUTH_PROVIDER": "dev"},                                  # unauthenticated mode
++])
++def test_production_refuses_to_start_with_unsafe_auth(tmp_path, overrides):
++    proc = start(chat_env(tmp_path, "http://127.0.0.1:9", **overrides))
++    try:
++        proc.wait(timeout=STARTUP_TIMEOUT)
++    except subprocess.TimeoutExpired:
++        stop(proc)
++        pytest.fail(f"started with unsafe auth settings {overrides}")
++    assert proc.returncode != 0
++
++
++# --- auth at the door -----------------------------------------------------------------
++
++def test_health_needs_no_token(chat):
++    assert chat.get("/health").status_code == 200
++
++
++@pytest.mark.parametrize("headers", [
++    {},
++    {"Authorization": "Bearer not-a-jwt"},
++    {"Authorization": f"Bearer {make_jwt('usr_forger', secret='a-different-secret-of-32-characters!!')}"},
++    {"Authorization": f"Bearer {make_jwt('usr_late', ttl=-10)}"},
++])
++def test_missing_forged_or_expired_tokens_are_401(chat, api, headers):
++    before = len(api.calls)
++    assert chat.get("/api/sessions", headers=headers).status_code == 401
++    # Rejected locally: a bad signature never costs a call to apps/api.
++    assert len(api.calls) == before
++
++
++def test_revoked_session_is_401_even_with_a_valid_signature(chat, api):
++    token = api.sign_in("usr_revoked")
++    assert chat.get("/api/sessions", headers=auth(token)).status_code == 200
++    api.revoke(token)
++    assert chat.get("/api/sessions", headers=auth(token)).status_code == 401
++
++
++def test_role_without_ai_invoke_is_403(chat, api):
++    token = api.sign_in("usr_noai", permissions=["org:read"])
++    resp = chat.post("/api/sessions", json={}, headers=auth(token))
++    assert resp.status_code == 403
++
++
++def test_apps_api_down_is_503_not_401(tmp_path):
++    env = chat_env(tmp_path, f"http://127.0.0.1:{free_port()}")  # nothing listening
++    base = f"http://127.0.0.1:{env['PORT']}"
++    proc = start(env)
++    try:
++        wait_until_healthy(proc, base)
++        resp = httpx.get(f"{base}/api/sessions", headers=auth(make_jwt("usr_x")), timeout=30)
++        assert resp.status_code == 503
++    finally:
++        stop(proc)
++
++
++# --- the chat, through the tools, into the connectors ---------------------------------
++
++def test_chat_answers_from_the_mcp_connectors(chat, api):
++    token = api.sign_in("usr_alice")
++    session = chat.post("/api/sessions", json={"title": "Inventory"}, headers=auth(token))
++    assert session.status_code == 201, session.text
++    sid = session.json()["id"]
++
++    turn = chat.post(f"/api/sessions/{sid}/messages", json={"content": "Which applications do we have?"},
++                     headers=auth(token))
++    assert turn.status_code == 200, turn.text
++    body = turn.json()
++    assert body["tools_used"] == ["fetch_applications"]
++    reply = body["assistant"]["content"]
++    assert reply.startswith("You have ") and "applications:" in reply
++
++    deps = chat.post(f"/api/sessions/{sid}/messages", json={"content": "What depends on what?"},
++                     headers=auth(token)).json()
++    assert deps["tools_used"] == ["fetch_edges"]
++    assert "dependencies" in deps["assistant"]["content"]
++
++    stored = chat.get(f"/api/sessions/{sid}", headers=auth(token)).json()
++    assert [m["role"] for m in stored["messages"]] == ["user", "assistant", "user", "assistant"]
++    assert stored["messages"][1]["content"] == reply
++
++
++def test_users_cannot_see_each_others_chats(chat, api):
++    alice, bob = api.sign_in("usr_alice2"), api.sign_in("usr_bob2")
++    sid = chat.post("/api/sessions", json={"title": "Private"}, headers=auth(alice)).json()["id"]
++
++    assert chat.get(f"/api/sessions/{sid}", headers=auth(bob)).status_code == 404
++    assert chat.post(f"/api/sessions/{sid}/messages", json={"content": "hi"}, headers=auth(bob)).status_code == 404
++    assert chat.delete(f"/api/sessions/{sid}", headers=auth(bob)).status_code == 404
++    assert all(s["id"] != sid for s in chat.get("/api/sessions", headers=auth(bob)).json())
++    assert chat.get(f"/api/sessions/{sid}", headers=auth(alice)).status_code == 200
++
++
++def test_session_lifecycle(chat, api):
++    token = api.sign_in("usr_cycle")
++    sid = chat.post("/api/sessions", json={}, headers=auth(token)).json()["id"]
++
++    assert chat.patch(f"/api/sessions/{sid}", json={"title": "Renamed"}, headers=auth(token)).json()["title"] == "Renamed"
++    assert chat.post(f"/api/sessions/{sid}/close", headers=auth(token)).json()["status"] == "closed"
++    assert chat.post(f"/api/sessions/{sid}/messages", json={"content": "hello"}, headers=auth(token)).status_code == 409
++    assert chat.post(f"/api/sessions/{sid}/reopen", headers=auth(token)).json()["status"] == "active"
++    assert chat.post(f"/api/sessions/{sid}/messages", json={"content": "hello"}, headers=auth(token)).status_code == 200
++    assert chat.delete(f"/api/sessions/{sid}", headers=auth(token)).status_code == 204
++    assert chat.get(f"/api/sessions/{sid}", headers=auth(token)).status_code == 404
+diff --git a/apps/decision-cortex/tests/e2e/test_mcp_stdio.py b/apps/decision-cortex/tests/e2e/test_mcp_stdio.py
+new file mode 100644
+index 0000000..d1560e4
+--- /dev/null
++++ b/apps/decision-cortex/tests/e2e/test_mcp_stdio.py
+@@ -0,0 +1,159 @@
++"""The MCP connector server end to end, the way an MCP client sees it.
++
++The unit tests call the connector code in-process. These start the real
++server as a subprocess (`python -m src.main mcp`) and talk to it over stdio
++with the MCP client SDK, so they also cover the entry point, the transport,
++tool registration and JSON serialization. They also pin the contract the
++roadmap generator depends on: `fetch_applications` must return Peter's
++Application schema, in order.
++
++No credentials or network: the subprocess runs on the built-in sample data.
++"""
++from __future__ import annotations
++
++import csv
++import json
++import os
++import sys
++from contextlib import asynccontextmanager
++from pathlib import Path
++
++import pytest
++from mcp import ClientSession, StdioServerParameters
++from mcp.client.stdio import stdio_client
++
++from src.connectors.export import build_csv_tables
++from src.connectors.schema import APPLICATION_FIELDS
++
++ROOT = Path(__file__).resolve().parents[2]
++LIVE_CREDENTIALS = ("BLUEDOLPHIN_API_KEY", "BLUEDOLPHIN_TENANT", "LEANIX_API_TOKEN", "LEANIX_HOST")
++ALL_TOOLS = {"fetch_nodes", "fetch_applications", "fetch_edges", "health_check", "export_csv"}
++
++
++@asynccontextmanager
++async def mcp_session():
++    # Strip live credentials so the subprocess always runs on sample data.
++    env = {k: v for k, v in os.environ.items() if k not in LIVE_CREDENTIALS}
++    params = StdioServerParameters(command=sys.executable, args=["-m", "src.main", "mcp"], cwd=str(ROOT), env=env)
++    async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
++        await session.initialize()
++        yield session
++
++
++def read_csv(path: Path) -> list[list[str]]:
++    with open(path, newline="", encoding="utf-8") as f:
++        return list(csv.reader(f))
++
++
++async def call(session: ClientSession, name: str, args: dict | None = None):
++    result = await session.call_tool(name, args or {})
++    assert not result.isError, result.content
++    if result.structuredContent is not None:
++        data = result.structuredContent
++        # FastMCP wraps non-object results as {"result": ...}.
++        return data["result"] if set(data) == {"result"} else data
++    return json.loads(result.content[0].text)  # type: ignore[union-attr]
++
++
++async def test_lists_every_connector_tool_with_a_schema():
++    async with mcp_session() as session:
++        tools = {t.name: t for t in (await session.list_tools()).tools}
++    assert set(tools) == ALL_TOOLS
++    for tool in tools.values():
++        assert tool.description, f"{tool.name} has no description for the model"
++        assert tool.inputSchema.get("type") == "object"
++    assert "node_type" in tools["fetch_nodes"].inputSchema["properties"]
++    assert "edge_type" in tools["fetch_edges"].inputSchema["properties"]
++
++
++async def test_fetch_applications_matches_the_roadmap_generators_schema():
++    async with mcp_session() as session:
++        data = await call(session, "fetch_applications")
++
++    assert data["count"] == len(data["applications"]) > 0
++    for app in data["applications"]:
++        assert tuple(app) == APPLICATION_FIELDS, "field set or order drifted from Peter's schema"
++        assert app["id"] and app["name"]
++        # Crypto fields are off by default (see README), so they must be empty.
++        for field in ("cryptography", "pqc_readiness", "crypto_agility", "key_management_type"):
++            assert not app[field], f"{field} leaked while INCLUDE_CRYPTO_FIELDS is off"
++
++    assert data["is_partial"] is False
++    assert set(data["sources_ok"]) == {"bluedolphin", "leanix"}
++    assert not data["sources_failed"]
++    assert set(data["mode"].values()) == {"sample"}
++
++
++async def test_nodes_and_edges_form_a_consistent_graph():
++    async with mcp_session() as session:
++        nodes = (await call(session, "fetch_nodes"))["nodes"]
++        apps = (await call(session, "fetch_nodes", {"node_type": "application"}))["nodes"]
++        deps = (await call(session, "fetch_edges", {"edge_type": "depends_on"}))["edges"]
++        every_edge = (await call(session, "fetch_edges"))["edges"]
++
++    ids = {n["id"] for n in nodes}
++    assert apps and all(n["node_type"] == "application" for n in apps)
++    assert {n["id"] for n in apps} <= ids
++    assert deps and all(e["edge_type"] == "depends_on" for e in deps)
++    # Every edge must point at nodes that exist, or the roadmap's ordering is wrong.
++    dangling = [e for e in every_edge if e["from_node_id"] not in ids or e["to_node_id"] not in ids]
++    assert dangling == []
++
++
++async def test_filters_that_match_nothing_return_empty_not_errors():
++    async with mcp_session() as session:
++        nodes = await call(session, "fetch_nodes", {"node_type": "no_such_type"})
++        edges = await call(session, "fetch_edges", {"edge_type": "no_such_type"})
++    assert nodes["count"] == 0 and nodes["nodes"] == []
++    assert edges["count"] == 0 and edges["edges"] == []
++
++
++async def test_health_check_reports_both_sources():
++    async with mcp_session() as session:
++        statuses = await call(session, "health_check")
++    assert {s["source"] for s in statuses} == {"bluedolphin", "leanix"}
++
++
++async def test_bad_arguments_are_a_tool_error_not_a_crash():
++    async with mcp_session() as session:
++        result = await session.call_tool("fetch_nodes", {"node_type": 123})
++        assert result.isError
++        # The server is still answering after the bad call.
++        assert (await call(session, "fetch_applications"))["count"] > 0
++
++
++async def test_export_csv_writes_every_table(tmp_path):
++    async with mcp_session() as session:
++        data = await call(session, "export_csv", {"output_dir": str(tmp_path)})
++
++    assert data["ok"] is True
++    expected = {
++        "applications.csv", "dependencies.csv", "data_objects.csv", "interfaces.csv",
++        "it_components.csv", "business_capabilities.csv", "relationships.csv",
++    }
++    assert set(data["files"]) == expected
++    for name, info in data["files"].items():
++        rows = read_csv(tmp_path / name)
++        assert len(rows) - 1 == info["rows"], f"{name}: row count does not match what the tool reported"
++
++    header = read_csv(tmp_path / "applications.csv")[0]
++    assert tuple(header[: len(APPLICATION_FIELDS)]) == APPLICATION_FIELDS
++
++
++def test_checked_in_example_output_matches_the_sample_data():
++    """example_output/ is the documented shape; it must not drift from the code."""
++    tables = build_csv_tables(*_sample_topology())
++    for name, (columns, rows) in tables.items():
++        path = ROOT / "example_output" / name
++        if not path.exists():
++            pytest.fail(f"example_output/{name} is missing; regenerate it with export_csv")
++        assert read_csv(path)[0] == list(columns), f"example_output/{name} header drifted from the code"
++
++
++def _sample_topology():
++    import asyncio
++
++    from src.connectors.topology import all_topology
++
++    topo = asyncio.run(all_topology())
++    return topo["nodes"], topo["edges"]
+diff --git a/apps/web/package.json b/apps/web/package.json
+index a79227c..c1d6c1e 100644
+--- a/apps/web/package.json
++++ b/apps/web/package.json
+@@ -8,7 +8,7 @@
+     "start": "next start",
+     "lint": "next lint",
+     "typecheck": "tsc --noEmit",
+-    "test": "echo \"(web) no tests yet\" && exit 0"
++    "test": "vitest run"
+   },
+   "dependencies": {
+     "next": "^14.2.5",
+@@ -23,7 +23,8 @@
+     "eslint-config-next": "^14.2.5",
+     "postcss": "^8.4.31",
+     "tailwindcss": "^4.3.3",
+-    "typescript": "^5.5.4"
++    "typescript": "^5.5.4",
++    "vitest": "^2.1.9"
+   },
+   "optionalDependencies": {
+     "lightningcss-linux-x64-gnu": "^1.32.0",
+diff --git a/apps/web/test/roadmap.test.ts b/apps/web/test/roadmap.test.ts
+new file mode 100644
+index 0000000..a8a2113
+--- /dev/null
++++ b/apps/web/test/roadmap.test.ts
+@@ -0,0 +1,106 @@
++/**
++ * The roadmap: upgrade prioritization (lib/priority.ts) and the plan data
++ * the roadmap pages are built from (lib/data.ts getRoadmap).
++ *
++ * The roadmap generator's backend is not built yet, so the web app runs on the
++ * Northwind sample. These tests pin the behaviour the generator's output will
++ * have to keep: scores in range, ranks dense and ordered, and every work item
++ * and service group pointing at applications that exist.
++ */
++
++import { describe, expect, it } from "vitest";
++
++import { getRoadmap } from "@/lib/data";
++import { describeWeights, rankApplications, upgradePriority } from "@/lib/priority";
++import { APPLICATION_DETAILS, APPLICATIONS, SERVICE_GROUPS } from "@/mock/northwind";
++import type { Application } from "@/mock/types";
++
++const base = APPLICATIONS[0]!;
++const baseDetail = APPLICATION_DETAILS[base.id]!;
++
++function withApp(overrides: Partial<Application>) {
++  return upgradePriority({ ...base, ...overrides }, baseDetail);
++}
++
++describe("upgrade priority", () => {
++  it("has detail for every application, so ranking never sees undefined", () => {
++    for (const app of APPLICATIONS) expect(APPLICATION_DETAILS[app.id], app.id).toBeDefined();
++  });
++
++  it("ranks every application once, most urgent first, with dense ranks", () => {
++    const ranked = rankApplications(APPLICATIONS, APPLICATION_DETAILS);
++
++    expect(ranked.map((r) => r.rank)).toEqual(APPLICATIONS.map((_, i) => i + 1));
++    expect(new Set(ranked.map((r) => r.app.id)).size).toBe(APPLICATIONS.length);
++    for (let i = 1; i < ranked.length; i++) {
++      const [prev, next] = [ranked[i - 1]!, ranked[i]!];
++      expect(prev.priority.score).toBeGreaterThanOrEqual(next.priority.score);
++      if (prev.priority.score === next.priority.score) {
++        // Ties go to the less ready application.
++        expect(prev.app.readiness).toBeLessThanOrEqual(next.app.readiness);
++      }
++    }
++  });
++
++  it("keeps every score and factor within 0-100 and explains the top two drivers", () => {
++    for (const { priority } of rankApplications(APPLICATIONS, APPLICATION_DETAILS)) {
++      expect(priority.score).toBeGreaterThanOrEqual(0);
++      expect(priority.score).toBeLessThanOrEqual(100);
++      expect(priority.factors).toHaveLength(6);
++      for (const factor of priority.factors) {
++        expect(factor.score).toBeGreaterThanOrEqual(0);
++        expect(factor.score).toBeLessThanOrEqual(100);
++      }
++      expect(priority.drivers).toHaveLength(2);
++    }
++  });
++
++  it("uses weights that add up to 100%", () => {
++    const percents = [...describeWeights().matchAll(/(\d+)%/g)].map((m) => Number(m[1]));
++    expect(percents).toHaveLength(6);
++    expect(percents.reduce((a, b) => a + b, 0)).toBe(100);
++  });
++
++  it("treats a deprecated algorithm as the worst crypto case", () => {
++    const priority = withApp({ algorithms: ["3DES", "AES-256-GCM"] });
++    const crypto = priority.factors.find((f) => f.key === "crypto")!;
++    expect(crypto.score).toBe(100);
++    expect(crypto.reason).toContain("3DES");
++  });
++
++  it("scores post-quantum-only crypto as no crypto risk", () => {
++    const crypto = withApp({ algorithms: ["ML-KEM-768", "ML-DSA-65"] }).factors.find((f) => f.key === "crypto")!;
++    expect(crypto.score).toBe(0);
++  });
++
++  it("never lowers priority when risk goes up", () => {
++    const low = withApp({ dataClassification: "Public", exposure: "Internal", readiness: 90 }).score;
++    const high = withApp({ dataClassification: "Restricted", exposure: "Public", readiness: 10 }).score;
++    expect(high).toBeGreaterThan(low);
++  });
++});
++
++describe("roadmap plan data", () => {
++  it("assigns every application to exactly one service group", async () => {
++    const ids = APPLICATIONS.map((a) => a.id).sort();
++    const grouped = SERVICE_GROUPS.flatMap((g) => g.apps).sort();
++    expect(grouped).toEqual(ids);
++  });
++
++  it("only schedules work for applications in the inventory, in a planned quarter", async () => {
++    const roadmap = await getRoadmap();
++    const names = new Set(APPLICATIONS.map((a) => a.name));
++    for (const item of roadmap.items) {
++      // Organization-wide items (e.g. the board review) list no applications.
++      for (const app of item.apps) expect(names.has(app), `${item.id} -> ${app}`).toBe(true);
++      expect(roadmap.quarters, item.id).toContain(item.quarter);
++      expect(item.date, item.id).toMatch(/^\d{4}-\d{2}-\d{2}$/);
++      expect(Number.isNaN(Date.parse(item.date)), item.id).toBe(false);
++    }
++  });
++
++  it("has unique work item ids", async () => {
++    const { items } = await getRoadmap();
++    expect(new Set(items.map((i) => i.id)).size).toBe(items.length);
++  });
++});
+diff --git a/apps/web/test/simulator.test.ts b/apps/web/test/simulator.test.ts
+new file mode 100644
+index 0000000..0f87327
+--- /dev/null
++++ b/apps/web/test/simulator.test.ts
+@@ -0,0 +1,133 @@
++/**
++ * The integration simulator: the what-if model (lib/simulator.ts) and the
++ * downloadable results report (components/app/simulator/report.ts).
++ *
++ * The simulator runs entirely in the browser on the organization's recorded
++ * baseline, so these are the behaviours a user relies on: it opens on the
++ * recorded values, moves the right way when a slider moves, stays in range,
++ * and the report it exports is safe to open.
++ */
++
++import { describe, expect, it } from "vitest";
++
++import { buildReportHtml, fileStem, type SimulationResult } from "@/components/app/simulator/report";
++import {
++  exposureStatus,
++  flowExposure,
++  integrationReadiness,
++  nodeExposure,
++  readinessStatus,
++} from "@/lib/simulator";
++import { SIM_BASELINE, SIM_BASELINE_READINESS, SIM_FLOWS, SIM_NODES } from "@/mock/northwind";
++import type { SimInputs } from "@/mock/types";
++
++const nodeById = new Map(SIM_NODES.map((n) => [n.id, n]));
++
++function exposures(inputs: SimInputs) {
++  return new Map(SIM_NODES.map((n) => [n.id, nodeExposure(n, SIM_FLOWS, inputs, SIM_BASELINE)]));
++}
++
++describe("simulator model", () => {
++  it("has flows that connect nodes that exist", () => {
++    for (const flow of SIM_FLOWS) {
++      expect(nodeById.has(flow.from), `${flow.id} from ${flow.from}`).toBe(true);
++      expect(nodeById.has(flow.to), `${flow.id} to ${flow.to}`).toBe(true);
++    }
++  });
++
++  it("opens on the recorded baseline", () => {
++    for (const node of SIM_NODES) {
++      expect(nodeExposure(node, SIM_FLOWS, SIM_BASELINE, SIM_BASELINE), node.id).toBe(node.baseExposure);
++    }
++    for (const flow of SIM_FLOWS) {
++      expect(flowExposure(flow, SIM_BASELINE, SIM_BASELINE), flow.id).toBe(flow.baseExposure);
++    }
++    expect(integrationReadiness(SIM_BASELINE, SIM_BASELINE, SIM_BASELINE_READINESS)).toBe(SIM_BASELINE_READINESS);
++  });
++
++  it("raises exposure and lowers readiness when third-party exposure goes up", () => {
++    const worse = { ...SIM_BASELINE, thirdPartyExposure: SIM_BASELINE.thirdPartyExposure + 20 };
++    const after = exposures(worse);
++    for (const node of SIM_NODES) expect(after.get(node.id)!, node.id).toBeGreaterThanOrEqual(node.baseExposure);
++    expect(integrationReadiness(worse, SIM_BASELINE, SIM_BASELINE_READINESS)).toBeLessThan(SIM_BASELINE_READINESS);
++  });
++
++  it("weights third-party exposure toward the external zone", () => {
++    const worse = { ...SIM_BASELINE, thirdPartyExposure: SIM_BASELINE.thirdPartyExposure + 20 };
++    const after = exposures(worse);
++    const rise = (zone: "external" | "enterprise") => {
++      const nodes = SIM_NODES.filter((n) => n.zone === zone && n.baseExposure < 90);
++      return Math.max(...nodes.map((n) => after.get(n.id)! - n.baseExposure));
++    };
++    expect(rise("external")).toBeGreaterThan(rise("enterprise"));
++  });
++
++  it("lowers exposure and raises readiness as controls and inventory improve", () => {
++    const better = { ...SIM_BASELINE, controlMaturity: 90, inventoryCompleteness: 90 };
++    const after = exposures(better);
++    for (const node of SIM_NODES) expect(after.get(node.id)!, node.id).toBeLessThanOrEqual(node.baseExposure);
++    expect(integrationReadiness(better, SIM_BASELINE, SIM_BASELINE_READINESS)).toBeGreaterThan(SIM_BASELINE_READINESS);
++  });
++
++  it.each([
++    { dataSensitivity: 100, thirdPartyExposure: 100, inventoryCompleteness: 0, controlMaturity: 0 },
++    { dataSensitivity: 0, thirdPartyExposure: 0, inventoryCompleteness: 100, controlMaturity: 100 },
++  ])("stays in range at the slider extremes (%o)", (inputs) => {
++    for (const node of SIM_NODES) {
++      const value = nodeExposure(node, SIM_FLOWS, inputs, SIM_BASELINE);
++      expect(value).toBeGreaterThanOrEqual(5);
++      expect(value).toBeLessThanOrEqual(99);
++    }
++    for (const flow of SIM_FLOWS) {
++      const value = flowExposure(flow, inputs, SIM_BASELINE);
++      expect(value).toBeGreaterThanOrEqual(5);
++      expect(value).toBeLessThanOrEqual(99);
++    }
++    const readiness = integrationReadiness(inputs, SIM_BASELINE, SIM_BASELINE_READINESS);
++    expect(readiness).toBeGreaterThanOrEqual(0);
++    expect(readiness).toBeLessThanOrEqual(100);
++  });
++
++  it("maps scores to statuses at the documented thresholds", () => {
++    expect([69, 70, 84, 85].map(exposureStatus)).toEqual(["on_track", "needs_attention", "needs_attention", "at_risk"]);
++    expect([49, 50, 74, 75].map(readinessStatus)).toEqual(["at_risk", "needs_attention", "needs_attention", "on_track"]);
++  });
++});
++
++describe("simulation results report", () => {
++  function result(overrides: Partial<SimulationResult> = {}): SimulationResult {
++    const inputs = { ...SIM_BASELINE, thirdPartyExposure: 80 };
++    return {
++      orgName: "Northwind",
++      userName: "An Architect",
++      generatedAt: new Date("2026-12-05T10:30:00Z"),
++      inputs,
++      baseline: SIM_BASELINE,
++      readiness: integrationReadiness(inputs, SIM_BASELINE, SIM_BASELINE_READINESS),
++      baselineReadiness: SIM_BASELINE_READINESS,
++      nodes: SIM_NODES.map((n) => ({ ...n, exposure: nodeExposure(n, SIM_FLOWS, inputs, SIM_BASELINE) })),
++      flows: SIM_FLOWS.map((f) => ({ ...f, exposure: flowExposure(f, inputs, SIM_BASELINE) })),
++      ...overrides,
++    };
++  }
++
++  it("lists every node and flow", () => {
++    const html = buildReportHtml(result());
++    expect(html.startsWith("<!doctype html>")).toBe(true);
++    for (const node of SIM_NODES) expect(html).toContain(node.name.replace(/&/g, "&#38;"));
++    expect((html.match(/<tr>/g) ?? []).length).toBeGreaterThanOrEqual(SIM_NODES.length + SIM_FLOWS.length);
++  });
++
++  it("escapes names, so an organization or node name cannot inject markup", () => {
++    const evil = '<img src=x onerror="alert(1)">';
++    const r = result({ orgName: evil });
++    r.nodes = [{ ...r.nodes[0]!, name: evil }, ...r.nodes.slice(1)];
++    const html = buildReportHtml(r);
++    expect(html).not.toContain(evil);
++    expect(html).not.toMatch(/<img/i);
++  });
++
++  it("names the download by date", () => {
++    expect(fileStem(new Date("2026-12-05T23:59:00Z"))).toBe("quantinnel-simulation-2026-12-05");
++  });
++});
+diff --git a/apps/web/vitest.config.ts b/apps/web/vitest.config.ts
+new file mode 100644
+index 0000000..e3b510d
+--- /dev/null
++++ b/apps/web/vitest.config.ts
+@@ -0,0 +1,13 @@
++import path from "node:path";
++
++import { defineConfig } from "vitest/config";
++
++export default defineConfig({
++  resolve: {
++    alias: { "@": path.resolve(__dirname) },
++  },
++  test: {
++    environment: "node",
++    include: ["test/**/*.test.ts"],
++  },
++});
+diff --git a/e2e/README.md b/e2e/README.md
+new file mode 100644
+index 0000000..a1eeff4
+--- /dev/null
++++ b/e2e/README.md
+@@ -0,0 +1,87 @@
++# End-to-end tests: AI features and Control Tower integration
++
++These tests check the AI features (chat, MCP connectors, roadmap, simulator)
++and the points where they meet Control Tower Core (auth and the API). Each
++layer is tested in the place that can run it.
++
++| Suite | Where | What it starts | Runs in |
++|---|---|---|---|
++| Cross-service chat | `e2e/ai-chat.e2e.test.ts` | real apps/api on Postgres, real decision-cortex process, apps/web chat proxy handler | `npm run test:e2e` (CI job `e2e`) |
++| Chat backend as a process | `apps/decision-cortex/tests/e2e/test_chat_process.py` | `python -m src.main` with production JWT auth, a stand-in `/v1/me` | `pytest` |
++| MCP connector server over stdio | `apps/decision-cortex/tests/e2e/test_mcp_stdio.py` | `python -m src.main mcp` and the MCP client SDK | `pytest` |
++| Roadmap prioritization and plan data | `apps/web/test/roadmap.test.ts` | nothing (pure logic) | `npm test -w apps/web` |
++| Simulator model and report | `apps/web/test/simulator.test.ts` | nothing (pure logic) | `npm test -w apps/web` |
++
++No suite needs an LLM API key or network access. The chat backend runs
++`tests.e2e.scripted_llm:ScriptedToolProvider`, a deterministic model that
++always calls a connector tool before answering. A reply like "You have 12
++applications: …" could only have come from the connector data, so a passing
++test shows the whole path ran.
++
++## The cross-service path
++
++```
++qi_session cookie --> apps/web /api/chat/*  --GET /v1/me-->  apps/api (Postgres)
++                          |  Bearer <jwt>
++                          v
++                     decision-cortex  --GET /v1/me-->  apps/api
++                          |  tool loop
++                          v
++                     MCP connector tools (BlueDolphin / LeanIX sample data)
++```
++
++What `ai-chat.e2e.test.ts` checks:
++
++- A member signs up, verifies, signs in and creates an org through apps/api.
++  They chat through the web proxy, and the reply comes from `fetch_applications`
++  or `fetch_edges`. The history is listed and stored.
++- Every role in the matrix (readonly, enterprise_architect, cso, cto) can use
++  the assistant, since `ai:invoke` is a baseline permission.
++- Chats are private: another member of the same org gets 404 on read, send
++  and delete.
++- A user without `ai:invoke` (no organization) gets 403 at the proxy and also
++  when calling decision-cortex directly.
++- After sign-out, the still-validly-signed JWT gets 401 at both hops.
++- Tokens apps/api never issued get 401: a forged signature, or the right
++  secret with no session behind it.
++- Proxy guards: no cookie gives 401, a foreign `Origin` gives 403
++  `csrf_failed`, and non-`sessions` routes or path traversal give 404.
++- Chat backend errors come back in apps/api's `{error: {code, message}}`
++  envelope (404 `not_found`, 409 `conflict`).
++- Outages: decision-cortex down gives 502 `assistant_unavailable`, and
++  apps/api down gives 502 `store_unavailable`. Neither gives 401.
++
++## Running locally
++
++```bash
++# 1. apps/api's database, migrated and seeded (same as apps/api's own tests)
++npm run db:up      --workspace=apps/api
++npm run db:migrate --workspace=apps/api
++npm run db:seed    --workspace=apps/api
++
++# 2. decision-cortex's Python deps (a venv at apps/decision-cortex/.venv is found automatically)
++cd apps/decision-cortex && python -m venv .venv && .venv/Scripts/pip install -r requirements.txt && cd ../..
++
++# 3. run, with DATABASE_URL from apps/api/.env
++export DATABASE_URL=postgresql://quantinnel:...@127.0.0.1:55432/quantinnel_dev
++npm run test:e2e
++```
++
++Without `DATABASE_URL`, or without a Python that has the requirements
++installed, the suite skips and prints what is missing. It never passes
++without checking anything. Set `E2E_PYTHON` to choose the interpreter.
++
++## Not covered yet
++
++- **Roadmap generator and simulator backends.** decision-cortex does not have
++  them yet (see its README). The web app computes both from the Northwind
++  sample. For now the tests pin the web logic and the data contract the
++  generator will consume: `fetch_applications` must return Peter's
++  Application schema, in order (`test_mcp_stdio.py`). Once the generator is
++  built, add its flow to `ai-chat.e2e.test.ts`'s stack.
++- **Browser-level UI.** The proxy route handler is called directly, not
++  through `next dev` and a browser. Add Playwright when UI flows need
++  covering.
++- **Live BlueDolphin and LeanIX.** The connectors run on sample data. Their
++  live HTTP code is covered by the `httpx.MockTransport` tests in
++  `apps/decision-cortex/tests/`.
+diff --git a/e2e/ai-chat.e2e.test.ts b/e2e/ai-chat.e2e.test.ts
+new file mode 100644
+index 0000000..0de7ec6
+--- /dev/null
++++ b/e2e/ai-chat.e2e.test.ts
+@@ -0,0 +1,256 @@
++/**
++ * The AI assistant end to end, across Control Tower Core and the AI service.
++ *
++ * Every request here takes the path a browser's does: a real apps/api session
++ * (signup -> verify -> login -> organization), its `qi_session` cookie handed
++ * to the web app's chat proxy, which checks the session with apps/api and
++ * forwards the JWT to the running decision-cortex, which verifies it, checks
++ * the session again, runs the tool loop and calls the MCP connectors.
++ *
++ * See support/stack.ts for how the stack is started, and README.md for how to
++ * run it.
++ */
++
++import { createHmac, randomUUID } from "node:crypto";
++
++import { NextRequest } from "next/server";
++import { expect, it } from "vitest";
++
++import { describeE2E, freePort, JWT_SECRET, loadChatProxy, useStack, WEB_ORIGIN, type Stack } from "./support/stack";
++
++type Method = "GET" | "POST" | "PATCH" | "DELETE";
++
++interface CallOptions {
++  cookie?: string;
++  body?: unknown;
++  origin?: string | null;
++  proxy?: Stack["proxy"];
++}
++
++interface Result {
++  status: number;
++  // eslint-disable-next-line @typescript-eslint/no-explicit-any
++  json: any;
++}
++
++/** One request to apps/web's `/api/chat/*`, as the browser would send it. */
++async function viaWeb(stack: Stack, method: Method, route: string, options: CallOptions = {}): Promise<Result> {
++  const headers = new Headers();
++  if (options.cookie) headers.set("cookie", options.cookie);
++  const origin = options.origin === undefined ? WEB_ORIGIN : options.origin;
++  if (origin) headers.set("origin", origin);
++  if (options.body !== undefined) headers.set("content-type", "application/json");
++
++  const request = new NextRequest(`${WEB_ORIGIN}/api/chat/${route}`, {
++    method,
++    headers,
++    body: options.body === undefined ? undefined : JSON.stringify(options.body),
++  });
++  const segments = route.split("?")[0]!.split("/");
++  const handler = (options.proxy ?? stack.proxy)[method];
++  const response = await handler(request, { params: { path: segments } });
++  const text = await response.text();
++  return { status: response.status, json: text ? JSON.parse(text) : null };
++}
++
++/** Straight to decision-cortex with the bearer JWT, skipping the web proxy. */
++async function direct(stack: Stack, method: Method, route: string, token: string, body?: unknown): Promise<Result> {
++  const response = await fetch(`${stack.cortex.url}/api/${route}`, {
++    method,
++    headers: {
++      authorization: `Bearer ${token}`,
++      ...(body === undefined ? {} : { "content-type": "application/json" }),
++    },
++    body: body === undefined ? undefined : JSON.stringify(body),
++  });
++  const text = await response.text();
++  return { status: response.status, json: text ? JSON.parse(text) : null };
++}
++
++function jwtOf(cookie: string): string {
++  return cookie.slice(cookie.indexOf("=") + 1);
++}
++
++function b64url(value: string | Buffer): string {
++  return Buffer.from(value).toString("base64url");
++}
++
++/** A well-formed HS256 session JWT, signed however the caller likes. */
++function mintJwt(claims: Record<string, unknown>, secret = JWT_SECRET): string {
++  const now = Math.floor(Date.now() / 1000);
++  const input = `${b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }))}.${b64url(
++    JSON.stringify({ sid: `ses_${randomUUID()}`, jti: randomUUID(), iat: now, exp: now + 3600, ...claims }),
++  )}`;
++  return `${input}.${createHmac("sha256", secret).update(input).digest("base64url")}`;
++}
++
++describeE2E("AI assistant across apps/web, apps/api and decision-cortex", () => {
++  const stack = useStack();
++  const createUserWithOrg: Stack["api"]["createUserWithOrg"] = (...args) => stack.api.createUserWithOrg(...args);
++  const createSignedInUser: Stack["api"]["createSignedInUser"] = (...args) => stack.api.createSignedInUser(...args);
++  const addMemberWithRole: Stack["api"]["addMemberWithRole"] = (...args) => stack.api.addMemberWithRole(...args);
++
++  it("answers a signed-in member from the MCP connectors, end to end", async () => {
++    const owner = await createUserWithOrg(stack.harness, "e2e-owner");
++
++    const created = await viaWeb(stack, "POST", "sessions", { cookie: owner.cookie, body: { title: "Inventory" } });
++    expect(created.status).toBe(201);
++    const sessionId = created.json.id as string;
++
++    const turn = await viaWeb(stack, "POST", `sessions/${sessionId}/messages`, {
++      cookie: owner.cookie,
++      body: { content: "Which applications do we have?" },
++    });
++    expect(turn.status).toBe(200);
++    expect(turn.json.tools_used).toEqual(["fetch_applications"]);
++    // Only the connector data could produce this: the model saw the tool result.
++    expect(turn.json.assistant.content).toMatch(/^You have \d+ applications: .+\.$/);
++
++    const deps = await viaWeb(stack, "POST", `sessions/${sessionId}/messages`, {
++      cookie: owner.cookie,
++      body: { content: "What depends on what?" },
++    });
++    expect(deps.json.tools_used).toEqual(["fetch_edges"]);
++
++    const listed = await viaWeb(stack, "GET", "sessions", { cookie: owner.cookie });
++    expect(listed.status).toBe(200);
++    expect(listed.json.map((chat: { id: string }) => chat.id)).toContain(sessionId);
++
++    const history = await viaWeb(stack, "GET", `sessions/${sessionId}`, { cookie: owner.cookie });
++    expect(history.json.messages.map((m: { role: string }) => m.role)).toEqual([
++      "user",
++      "assistant",
++      "user",
++      "assistant",
++    ]);
++    expect(history.json.messages[1].content).toBe(turn.json.assistant.content);
++  });
++
++  it.each(["readonly", "enterprise_architect", "cso", "cto"])(
++    "lets the %s role use the assistant (ai:invoke is baseline)",
++    async (role) => {
++      const owner = await createUserWithOrg(stack.harness, "e2e-roles-owner");
++      const member = await addMemberWithRole(stack.harness, owner, role, `e2e-${role}`);
++      const created = await viaWeb(stack, "POST", "sessions", { cookie: member.cookie, body: {} });
++      expect(created.status).toBe(201);
++    },
++  );
++
++  it("keeps chats private between members of the same organization", async () => {
++    const owner = await createUserWithOrg(stack.harness, "e2e-private-owner");
++    const member = await addMemberWithRole(stack.harness, owner, "readonly", "e2e-private-member");
++    const chat = await viaWeb(stack, "POST", "sessions", { cookie: owner.cookie, body: { title: "Board prep" } });
++
++    for (const [method, route, body] of [
++      ["GET", `sessions/${chat.json.id}`, undefined],
++      ["POST", `sessions/${chat.json.id}/messages`, { content: "show me" }],
++      ["DELETE", `sessions/${chat.json.id}`, undefined],
++    ] as const) {
++      const result = await viaWeb(stack, method, route, { cookie: member.cookie, body });
++      expect(result.status, `${method} ${route}`).toBe(404);
++      expect(result.json.error.code).toBe("not_found");
++    }
++    const memberChats = await viaWeb(stack, "GET", "sessions", { cookie: member.cookie });
++    expect(memberChats.json.map((c: { id: string }) => c.id)).not.toContain(chat.json.id);
++  });
++
++  it("refuses a user without ai:invoke (no organization) at both hops", async () => {
++    const loner = await createSignedInUser(stack.harness, "e2e-no-org");
++
++    const web = await viaWeb(stack, "POST", "sessions", { cookie: loner.cookie, body: {} });
++    expect(web.status).toBe(403);
++    expect(web.json.error.code).toBe("forbidden");
++
++    // Going around the proxy gets no further.
++    const cortex = await direct(stack, "POST", "sessions", jwtOf(loner.cookie), {});
++    expect(cortex.status).toBe(403);
++  });
++
++  it("cuts off chat access at both hops once the user signs out", async () => {
++    const owner = await createUserWithOrg(stack.harness, "e2e-signout");
++    const chat = await viaWeb(stack, "POST", "sessions", { cookie: owner.cookie, body: {} });
++    expect(chat.status).toBe(201);
++
++    const logout = await stack.harness.app.inject({
++      method: "POST",
++      url: "/v1/auth/logout",
++      headers: { cookie: owner.cookie },
++    });
++    expect(logout.statusCode).toBe(200);
++
++    // The JWT's signature and expiry are still valid; only the session check knows.
++    const web = await viaWeb(stack, "GET", `sessions/${chat.json.id}`, { cookie: owner.cookie });
++    expect(web.status).toBe(401);
++    const cortex = await direct(stack, "GET", `sessions/${chat.json.id}`, jwtOf(owner.cookie));
++    expect(cortex.status).toBe(401);
++  });
++
++  it("rejects tokens apps/api never issued", async () => {
++    const owner = await createUserWithOrg(stack.harness, "e2e-forgery");
++
++    // Right secret, but no such session: the session check catches it.
++    const unissued = mintJwt({ sub: owner.userId });
++    expect((await direct(stack, "GET", "sessions", unissued)).status).toBe(401);
++
++    // Wrong secret: rejected on the signature alone.
++    const forged = mintJwt({ sub: owner.userId }, "an-attacker-chosen-secret-of-32-chars!");
++    expect((await direct(stack, "GET", "sessions", forged)).status).toBe(401);
++    expect((await viaWeb(stack, "GET", "sessions", { cookie: `qi_session=${forged}` })).status).toBe(401);
++  });
++
++  it("guards the proxy: no cookie, foreign origin, unknown routes", async () => {
++    const owner = await createUserWithOrg(stack.harness, "e2e-guards");
++
++    const anonymous = await viaWeb(stack, "GET", "sessions");
++    expect(anonymous.status).toBe(401);
++    expect(anonymous.json.error.code).toBe("unauthenticated");
++
++    const csrf = await viaWeb(stack, "POST", "sessions", {
++      cookie: owner.cookie,
++      origin: "https://evil.example",
++      body: {},
++    });
++    expect(csrf.status).toBe(403);
++    expect(csrf.json.error.code).toBe("csrf_failed");
++
++    for (const route of ["health", "sessions/../health", "admin/sessions"]) {
++      const result = await viaWeb(stack, "GET", route, { cookie: owner.cookie });
++      expect(result.status, route).toBe(404);
++    }
++  });
++
++  it("relays chat backend errors in apps/api's error envelope", async () => {
++    const owner = await createUserWithOrg(stack.harness, "e2e-envelope");
++
++    const missing = await viaWeb(stack, "GET", "sessions/does-not-exist", { cookie: owner.cookie });
++    expect(missing.status).toBe(404);
++    expect(missing.json.error.code).toBe("not_found");
++
++    const chat = await viaWeb(stack, "POST", "sessions", { cookie: owner.cookie, body: {} });
++    await viaWeb(stack, "POST", `sessions/${chat.json.id}/close`, { cookie: owner.cookie });
++    const closed = await viaWeb(stack, "POST", `sessions/${chat.json.id}/messages`, {
++      cookie: owner.cookie,
++      body: { content: "still there?" },
++    });
++    expect(closed.status).toBe(409);
++    expect(closed.json.error.code).toBe("conflict");
++
++    const reopened = await viaWeb(stack, "POST", `sessions/${chat.json.id}/reopen`, { cookie: owner.cookie });
++    expect(reopened.json.status).toBe("active");
++  });
++
++  it("reports an outage as 'try again', never as 'sign in again'", async () => {
++    const owner = await createUserWithOrg(stack.harness, "e2e-outage");
++    const deadPort = await freePort();
++
++    const cortexDown = await loadChatProxy({ apiUrl: stack.apiUrl, chatUrl: `http://127.0.0.1:${deadPort}` });
++    const noAssistant = await viaWeb(stack, "POST", "sessions", { cookie: owner.cookie, body: {}, proxy: cortexDown });
++    expect(noAssistant.status).toBe(502);
++    expect(noAssistant.json.error.code).toBe("assistant_unavailable");
++
++    const apiDown = await loadChatProxy({ apiUrl: `http://127.0.0.1:${deadPort}`, chatUrl: stack.cortex.url });
++    const noApi = await viaWeb(stack, "POST", "sessions", { cookie: owner.cookie, body: {}, proxy: apiDown });
++    expect(noApi.status).toBe(502);
++    expect(noApi.json.error.code).toBe("store_unavailable");
++  });
++});
+diff --git a/e2e/support/stack.ts b/e2e/support/stack.ts
+new file mode 100644
+index 0000000..0d47e7d
+--- /dev/null
++++ b/e2e/support/stack.ts
+@@ -0,0 +1,215 @@
++/**
++ * Brings up the Control Tower stack the AI features run on, for real:
++ *
++ *   apps/api          in-process (buildApp), listening on a free port, real Postgres
++ *   decision-cortex   `python -m src.main` as a child process, production-style JWT
++ *                     auth with the session check pointed at the apps/api above
++ *   apps/web proxy    the `/api/chat/*` route handler, imported and called directly
++ *                     with real NextRequests (no `next dev` needed)
++ *
++ * The chat backend uses `tests.e2e.scripted_llm:ScriptedToolProvider`, a
++ * deterministic model that calls the MCP connector tools, so a reply proves
++ * the whole path ran: browser cookie -> web proxy -> apps/api session check ->
++ * decision-cortex JWT + session check -> tool loop -> connectors.
++ *
++ * Needs `DATABASE_URL` (migrated and seeded, as for apps/api's tests) and a
++ * Python with apps/decision-cortex's requirements. Without either, the suites
++ * SKIP loudly rather than pass having checked nothing.
++ */
++
++import { spawn, spawnSync, type ChildProcess } from "node:child_process";
++import { existsSync, mkdtempSync } from "node:fs";
++import { createServer } from "node:net";
++import { tmpdir } from "node:os";
++import path from "node:path";
++
++import { afterAll, beforeAll, describe, vi } from "vitest";
++
++// Types only: importing apps/api for real opens its database pool, which throws
++// without DATABASE_URL. It is loaded inside beforeAll, so a skipped suite never does.
++import type { Harness } from "../../apps/api/test/support/harness";
++
++type HarnessModule = typeof import("../../apps/api/test/support/harness");
++
++export const REPO_ROOT = path.resolve(__dirname, "../..");
++export const CORTEX_DIR = path.join(REPO_ROOT, "apps/decision-cortex");
++export const WEB_ORIGIN = "http://localhost:3000";
++
++// Shared by apps/api (signs the session JWT) and decision-cortex (verifies it).
++// Set before apps/api loads its config (in useStack's beforeAll).
++export const JWT_SECRET = "e2e-shared-session-signing-secret-0123456789";
++process.env.SESSION_JWT_SECRET = JWT_SECRET;
++process.env.CORS_ORIGINS = WEB_ORIGIN;
++
++function findPython(): string | null {
++  const candidates = [
++    process.env.E2E_PYTHON,
++    path.join(CORTEX_DIR, ".venv/Scripts/python.exe"),
++    path.join(CORTEX_DIR, ".venv/bin/python"),
++    "python3",
++    "python",
++  ].filter((candidate): candidate is string => Boolean(candidate));
++
++  for (const candidate of candidates) {
++    if (candidate.includes(path.sep) && !existsSync(candidate)) continue;
++    const probe = spawnSync(candidate, ["-c", "import fastapi, mcp, uvicorn, httpx"], { cwd: CORTEX_DIR });
++    if (probe.status === 0) return candidate;
++  }
++  return null;
++}
++
++const hasDatabase = Boolean(process.env.DATABASE_URL);
++export const PYTHON = findPython();
++
++const missing = [
++  !hasDatabase && "DATABASE_URL (see apps/api/README.md)",
++  !PYTHON && "a Python with apps/decision-cortex/requirements.txt installed (or set E2E_PYTHON)",
++].filter(Boolean);
++
++if (missing.length > 0) {
++  // eslint-disable-next-line no-console
++  console.warn(`\n[e2e] SKIPPING the cross-service suites. Missing: ${missing.join("; ")}.\n`);
++}
++
++/** describe() that skips, visibly, when the stack cannot be started. */
++export const describeE2E = missing.length === 0 ? describe : describe.skip;
++
++export async function freePort(): Promise<number> {
++  return new Promise((resolve, reject) => {
++    const server = createServer();
++    server.once("error", reject);
++    server.listen(0, "127.0.0.1", () => {
++      const address = server.address();
++      const port = typeof address === "object" && address ? address.port : 0;
++      server.close(() => resolve(port));
++    });
++  });
++}
++
++async function waitForHealthy(url: string, child: ChildProcess, output: () => string, timeoutMs = 30_000) {
++  const deadline = Date.now() + timeoutMs;
++  while (Date.now() < deadline) {
++    if (child.exitCode !== null) {
++      throw new Error(`decision-cortex exited with ${child.exitCode} during startup:\n${output()}`);
++    }
++    try {
++      const response = await fetch(url);
++      if (response.ok) return;
++    } catch {
++      // not listening yet
++    }
++    await new Promise((resolve) => setTimeout(resolve, 200));
++  }
++  throw new Error(`decision-cortex did not become healthy at ${url}:\n${output()}`);
++}
++
++export interface CortexProcess {
++  url: string;
++  stop(): Promise<void>;
++}
++
++/** Start the chat backend, checking sessions against `apiUrl`. */
++export async function startCortex(apiUrl: string): Promise<CortexProcess> {
++  if (!PYTHON) throw new Error("No Python available for decision-cortex");
++  const port = await freePort();
++  const env: NodeJS.ProcessEnv = {};
++  for (const [key, value] of Object.entries(process.env)) {
++    // Start from a clean slate: no live connector credentials, no stray chat config.
++    if (/^(CHAT_|BLUEDOLPHIN_|LEANIX_)/.test(key)) continue;
++    env[key] = value;
++  }
++  Object.assign(env, {
++    HOST: "127.0.0.1",
++    PORT: String(port),
++    PYTHONUNBUFFERED: "1",
++    CHAT_ENV: "production", // exercise the fail-closed production path, not the dev shortcuts
++    CHAT_AUTH_PROVIDER: "jwt",
++    CHAT_AUTH_JWT_SECRET: JWT_SECRET,
++    CHAT_AUTH_API_URL: apiUrl,
++    CHAT_DATABASE_URL: `sqlite:///${path.join(mkdtempSync(path.join(tmpdir(), "qi-e2e-chat-")), "chat.db").replace(/\\/g, "/")}`,
++    CHAT_LLM_PROVIDER: "tests.e2e.scripted_llm:ScriptedToolProvider",
++  });
++
++  let output = "";
++  const child = spawn(PYTHON, ["-m", "src.main"], { cwd: CORTEX_DIR, env, stdio: ["ignore", "pipe", "pipe"] });
++  child.stdout?.on("data", (chunk) => (output += chunk));
++  child.stderr?.on("data", (chunk) => (output += chunk));
++
++  const url = `http://127.0.0.1:${port}`;
++  try {
++    await waitForHealthy(`${url}/health`, child, () => output);
++  } catch (error) {
++    child.kill();
++    throw error;
++  }
++
++  return {
++    url,
++    stop: () =>
++      new Promise<void>((resolve) => {
++        if (child.exitCode !== null) return resolve();
++        child.once("exit", () => resolve());
++        child.kill();
++      }),
++  };
++}
++
++type RouteModule = typeof import("../../apps/web/app/api/chat/[...path]/route");
++
++/**
++ * The web app's chat proxy, loaded with its upstreams pointed at this stack.
++ * The route reads its env at import, so each call gets a fresh module.
++ */
++export async function loadChatProxy(env: { apiUrl: string; chatUrl: string }): Promise<RouteModule> {
++  process.env.API_BASE_URL = env.apiUrl;
++  process.env.CHAT_API_BASE_URL = env.chatUrl;
++  process.env.NEXT_PUBLIC_WEB_ORIGIN = WEB_ORIGIN;
++  process.env.CHAT_API_TIMEOUT_MS = "60000";
++  vi.resetModules();
++  return import("../../apps/web/app/api/chat/[...path]/route");
++}
++
++export interface Stack {
++  harness: Harness;
++  /** apps/api's test helpers (createUserWithOrg, addMemberWithRole, ...). */
++  api: HarnessModule;
++  apiUrl: string;
++  cortex: CortexProcess;
++  proxy: RouteModule;
++}
++
++/** The whole stack, once per suite file. */
++export function useStack(): Stack {
++  const stack = {} as Stack;
++
++  beforeAll(async () => {
++    // What apps/api's useApp() does, loaded lazily (see the import note above).
++    stack.api = await import("../../apps/api/test/support/harness");
++    const { buildApp } = await import("../../apps/api/src/app");
++    const { loadConfig } = await import("../../apps/api/src/config");
++    const { RecordingMailer } = await import("../../apps/api/src/authentication/services/mailer");
++    const config = loadConfig({ ...process.env, NODE_ENV: "test", LOG_LEVEL: "silent" } as NodeJS.ProcessEnv);
++    const mailer = new RecordingMailer();
++    const harness: Harness = { app: buildApp({ config, mailer }), mailer, config };
++    stack.harness = harness;
++    await harness.app.ready();
++
++    await harness.app.listen({ port: 0, host: "127.0.0.1" });
++    const address = harness.app.server.address();
++    const port = typeof address === "object" && address ? address.port : 0;
++    stack.apiUrl = `http://127.0.0.1:${port}`;
++    stack.cortex = await startCortex(stack.apiUrl);
++    stack.proxy = await loadChatProxy({ apiUrl: stack.apiUrl, chatUrl: stack.cortex.url });
++  }, 60_000);
++
++  afterAll(async () => {
++    await stack.cortex?.stop();
++    if (stack.harness) {
++      const { clearRoleCache } = await import("../../apps/api/src/authorization/services/authorization.service");
++      clearRoleCache();
++      await stack.harness.app.close();
++    }
++  });
++
++  return stack;
++}
+diff --git a/e2e/tsconfig.json b/e2e/tsconfig.json
+new file mode 100644
+index 0000000..b7418a0
+--- /dev/null
++++ b/e2e/tsconfig.json
+@@ -0,0 +1,18 @@
++{
++  "compilerOptions": {
++    "target": "ES2022",
++    "lib": ["ES2022", "DOM"],
++    "module": "ESNext",
++    "moduleResolution": "Bundler",
++    "strict": true,
++    "noEmit": true,
++    "skipLibCheck": true,
++    "esModuleInterop": true,
++    "resolveJsonModule": true,
++    "jsx": "preserve",
++    "types": ["node"],
++    "baseUrl": "..",
++    "paths": { "@/*": ["apps/web/*"] }
++  },
++  "include": ["**/*.ts", "../apps/api/src/**/*.ts", "../apps/api/database/**/*.ts"]
++}
+diff --git a/e2e/vitest.config.ts b/e2e/vitest.config.ts
+new file mode 100644
+index 0000000..0c76042
+--- /dev/null
++++ b/e2e/vitest.config.ts
+@@ -0,0 +1,19 @@
++import path from "node:path";
++
++import { defineConfig } from "vitest/config";
++
++export default defineConfig({
++  resolve: {
++    // apps/web's own path alias, so its route handlers import as they do under Next.
++    alias: { "@": path.resolve(__dirname, "../apps/web") },
++  },
++  test: {
++    root: path.resolve(__dirname, ".."),
++    environment: "node",
++    include: ["e2e/**/*.e2e.test.ts"],
++    // One stack per file, sharing apps/api's local database with its own tests.
++    fileParallelism: false,
++    testTimeout: 60_000,
++    hookTimeout: 90_000,
++  },
++});
+diff --git a/package-lock.json b/package-lock.json
+index 471aeb1..3c4325a 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -14,7 +14,8 @@
+       ],
+       "devDependencies": {
+         "drizzle-orm": "^0.45.3",
+-        "typescript": "^5.5.4"
++        "typescript": "^5.5.4",
++        "vitest": "^2.1.9"
+       }
+     },
+     "apps/api": {
+@@ -58,7 +59,8 @@
+         "eslint-config-next": "^14.2.5",
+         "postcss": "^8.4.31",
+         "tailwindcss": "^4.3.3",
+-        "typescript": "^5.5.4"
++        "typescript": "^5.5.4",
++        "vitest": "^2.1.9"
+       },
+       "optionalDependencies": {
+         "lightningcss-darwin-arm64": "^1.32.0",
+diff --git a/package.json b/package.json
+index ba6edf8..39ebc83 100644
+--- a/package.json
++++ b/package.json
+@@ -11,10 +11,13 @@
+     "lint": "npm run lint --workspaces --if-present",
+     "typecheck": "npm run typecheck --workspaces --if-present",
+     "test": "npm run test --workspaces --if-present",
+-    "build": "npm run build --workspaces --if-present"
++    "build": "npm run build --workspaces --if-present",
++    "test:e2e": "vitest run --config e2e/vitest.config.ts",
++    "typecheck:e2e": "tsc -p e2e/tsconfig.json"
+   },
+   "devDependencies": {
+     "drizzle-orm": "^0.45.3",
+-    "typescript": "^5.5.4"
++    "typescript": "^5.5.4",
++    "vitest": "^2.1.9"
+   }
+ }
+-- 
+2.47.1.windows.2
+
+
+From 701f068919edd294dc16086503b234ee5e6d6543 Mon Sep 17 00:00:00 2001
+From: russell habib <russell.p.habib@gmail.com>
+Date: Sat, 5 Dec 2026 14:52:15 -0800
+Subject: [PATCH 2/2] Make the AI end-to-end suite work with the AWS (Floci) CI
+
+- Build apps/api through its own test harness (useApp), loaded only when
+  the suite runs. On the AWS branch the harness wires the Cognito, policy
+  and rate-limit test doubles; building the app by hand would skip them.
+- Load DATABASE_URL from apps/api/.env and then the Floci-generated
+  .env.floci, the same way apps/api's vitest config does, so the suite
+  finds the emulator's RDS database.
+- Use the same apps/web vitest config as feature/upgrade-ci, and rename the
+  simulator test so the two branches don't add the same file twice.
+- CI: pin the e2e job to ubuntu-24.04 with a timeout, like the AWS CI. The
+  README gives the steps, verified against Floci, for moving the suite into
+  that CI's tests job.
+
+Verified by merging onto feature/upgrade-ci, then floci:up and db:seed:
+all 12 cross-service tests pass on the emulated RDS database.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01SXVPti8puJtKYNG3ULSQpL
+---
+ .github/workflows/ci.yml                      | 10 ++-
+ ...or.test.ts => simulator-scenarios.test.ts} |  0
+ apps/web/vitest.config.ts                     | 11 +++-
+ e2e/README.md                                 | 65 +++++++++++++++++--
+ e2e/support/stack.ts                          | 33 +++++-----
+ e2e/vitest.config.ts                          |  8 +++
+ 6 files changed, 99 insertions(+), 28 deletions(-)
+ rename apps/web/test/{simulator.test.ts => simulator-scenarios.test.ts} (100%)
+
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index a2f09c5..f6e9ea3 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -66,9 +66,15 @@ jobs:
+       - name: Test (pytest)
+         run: pytest
+ 
++  # The AI end-to-end suite: real apps/api, the real decision-cortex process and the apps/web
++  # chat proxy (see e2e/README.md). Standalone here because this branch's CI has no AWS emulator.
++  # Once the Floci CI (feature/upgrade-ci) is on main, drop this job and run the same suite as extra
++  # steps in its `tests` job, which already migrates and seeds the emulator's database
++  # (e2e/README.md has the exact steps, verified against Floci).
+   e2e:
+     name: End-to-end (apps/web proxy + apps/api + decision-cortex)
+-    runs-on: ubuntu-latest
++    runs-on: ubuntu-24.04
++    timeout-minutes: 20
+     services:
+       postgres:
+         image: postgres:16-alpine
+@@ -99,7 +105,7 @@ jobs:
+       - name: Install dependencies
+         run: |
+           npm ci
+-          pip install -r apps/decision-cortex/requirements.txt
++          python -m pip install -r apps/decision-cortex/requirements.txt
+ 
+       - name: Migrate and seed the database
+         run: |
+diff --git a/apps/web/test/simulator.test.ts b/apps/web/test/simulator-scenarios.test.ts
+similarity index 100%
+rename from apps/web/test/simulator.test.ts
+rename to apps/web/test/simulator-scenarios.test.ts
+diff --git a/apps/web/vitest.config.ts b/apps/web/vitest.config.ts
+index e3b510d..6a85942 100644
+--- a/apps/web/vitest.config.ts
++++ b/apps/web/vitest.config.ts
+@@ -1,13 +1,20 @@
+-import path from "node:path";
++import { fileURLToPath } from "node:url";
+ 
+ import { defineConfig } from "vitest/config";
+ 
+ export default defineConfig({
+   resolve: {
+-    alias: { "@": path.resolve(__dirname) },
++    // Mirrors the "@/*" path in tsconfig.json.
++    alias: { "@": fileURLToPath(new URL("./", import.meta.url)) },
+   },
+   test: {
++    name: "web",
+     environment: "node",
+     include: ["test/**/*.test.ts"],
++    coverage: {
++      provider: "v8",
++      include: ["lib/**/*.ts"],
++      reporter: ["text-summary", "lcov"],
++    },
+   },
+ });
+diff --git a/e2e/README.md b/e2e/README.md
+index a1eeff4..992484a 100644
+--- a/e2e/README.md
++++ b/e2e/README.md
+@@ -10,7 +10,7 @@ layer is tested in the place that can run it.
+ | Chat backend as a process | `apps/decision-cortex/tests/e2e/test_chat_process.py` | `python -m src.main` with production JWT auth, a stand-in `/v1/me` | `pytest` |
+ | MCP connector server over stdio | `apps/decision-cortex/tests/e2e/test_mcp_stdio.py` | `python -m src.main mcp` and the MCP client SDK | `pytest` |
+ | Roadmap prioritization and plan data | `apps/web/test/roadmap.test.ts` | nothing (pure logic) | `npm test -w apps/web` |
+-| Simulator model and report | `apps/web/test/simulator.test.ts` | nothing (pure logic) | `npm test -w apps/web` |
++| Simulator model and report | `apps/web/test/simulator-scenarios.test.ts` | nothing (pure logic) | `npm test -w apps/web` |
+ 
+ No suite needs an LLM API key or network access. The chat backend runs
+ `tests.e2e.scripted_llm:ScriptedToolProvider`, a deterministic model that
+@@ -62,14 +62,67 @@ npm run db:seed    --workspace=apps/api
+ # 2. decision-cortex's Python deps (a venv at apps/decision-cortex/.venv is found automatically)
+ cd apps/decision-cortex && python -m venv .venv && .venv/Scripts/pip install -r requirements.txt && cd ../..
+ 
+-# 3. run, with DATABASE_URL from apps/api/.env
+-export DATABASE_URL=postgresql://quantinnel:...@127.0.0.1:55432/quantinnel_dev
++# 3. run
+ npm run test:e2e
+ ```
+ 
+-Without `DATABASE_URL`, or without a Python that has the requirements
+-installed, the suite skips and prints what is missing. It never passes
+-without checking anything. Set `E2E_PYTHON` to choose the interpreter.
++`e2e/vitest.config.ts` loads `DATABASE_URL` the same way apps/api's own vitest
++config does: from `apps/api/.env`, then from the Floci-generated
++`apps/api/.env.floci`, which overrides it. Variables already set in the
++environment, as in CI, win over `.env`. Without a database, or without a
++Python that has the requirements installed, the suite skips and prints what is
++missing. It never passes without checking anything. Set `E2E_PYTHON` to
++choose the interpreter.
++
++## On the AWS CI (Floci)
++
++The AWS CI lives on `feature/upgrade-ci`. It runs the Floci emulator (RDS
++PostgreSQL, ElastiCache, Cognito, Verified Permissions, S3, ...) in its
++`tests` job instead of a plain Postgres service. This suite has been run
++against it: merged onto that branch, then `npm run floci:up` and
++`db:seed --workspace=apps/api`. All 12 tests passed on the emulated RDS
++database, with the Cognito-era auth routes.
++
++It works there because the suite builds apps/api through apps/api's own
++`useApp()`, which on that branch wires the Cognito, policy and rate-limit
++test doubles. The suite doesn't hand-build the app.
++
++When that branch reaches main, delete this branch's standalone `e2e` job from
++`ci.yml`. Then add these steps to the end of the `tests` job, which has already
++started Floci, migrated and seeded by that point:
++
++```yaml
++      # The AI end-to-end suite reuses this job's emulator-backed database: real apps/api,
++      # the real decision-cortex process and the apps/web chat proxy (see e2e/README.md).
++      - uses: actions/setup-python@v5
++        with:
++          python-version: '3.11'
++          cache: 'pip'
++          cache-dependency-path: apps/decision-cortex/requirements.txt
++
++      - name: Install decision-cortex dependencies
++        run: python -m pip install -r apps/decision-cortex/requirements.txt
++
++      - name: Typecheck the AI end-to-end suite
++        run: npm run typecheck:e2e
++
++      - name: AI end-to-end tests (web proxy + api + decision-cortex)
++        env:
++          E2E_PYTHON: python
++        run: npm run test:e2e
++```
++
++Merging also conflicts in `package.json` (keep both sides' scripts),
++`apps/web/package.json` (take that branch's), `package-lock.json` (take that
++branch's; it already has vitest) and `apps/decision-cortex/requirements.txt`
++(take the chat backend's real list; that branch only has a placeholder).
++`apps/web/vitest.config.ts` is identical on both branches, so it merges
++cleanly.
++
++Running Floci on Windows: if `floci:init` fails with `set: -: invalid option`
++or `$'\r': command not found`, the shell scripts or `apps/api/.env` were
++checked out with CRLF line endings. Convert them to LF. CI is unaffected
++because it checks out on Linux.
+ 
+ ## Not covered yet
+ 
+diff --git a/e2e/support/stack.ts b/e2e/support/stack.ts
+index 0d47e7d..49dd55b 100644
+--- a/e2e/support/stack.ts
++++ b/e2e/support/stack.ts
+@@ -25,8 +25,6 @@ import path from "node:path";
+ 
+ import { afterAll, beforeAll, describe, vi } from "vitest";
+ 
+-// Types only: importing apps/api for real opens its database pool, which throws
+-// without DATABASE_URL. It is loaded inside beforeAll, so a skipped suite never does.
+ import type { Harness } from "../../apps/api/test/support/harness";
+ 
+ type HarnessModule = typeof import("../../apps/api/test/support/harness");
+@@ -74,6 +72,14 @@ if (missing.length > 0) {
+ /** describe() that skips, visibly, when the stack cannot be started. */
+ export const describeE2E = missing.length === 0 ? describe : describe.skip;
+ 
++// apps/api's own test harness. Its useApp() is the one place that knows how to
++// build the app for tests (on the AWS branch it also wires the Cognito, policy
++// and rate-limit test doubles), so the stack reuses it rather than copying it.
++// Loaded only when the suite will run: importing apps/api opens its database
++// pool, which throws without DATABASE_URL.
++const harnessModule: HarnessModule | null =
++  missing.length === 0 ? await import("../../apps/api/test/support/harness") : null;
++
+ export async function freePort(): Promise<number> {
+   return new Promise((resolve, reject) => {
+     const server = createServer();
+@@ -182,18 +188,14 @@ export interface Stack {
+ export function useStack(): Stack {
+   const stack = {} as Stack;
+ 
+-  beforeAll(async () => {
+-    // What apps/api's useApp() does, loaded lazily (see the import note above).
+-    stack.api = await import("../../apps/api/test/support/harness");
+-    const { buildApp } = await import("../../apps/api/src/app");
+-    const { loadConfig } = await import("../../apps/api/src/config");
+-    const { RecordingMailer } = await import("../../apps/api/src/authentication/services/mailer");
+-    const config = loadConfig({ ...process.env, NODE_ENV: "test", LOG_LEVEL: "silent" } as NodeJS.ProcessEnv);
+-    const mailer = new RecordingMailer();
+-    const harness: Harness = { app: buildApp({ config, mailer }), mailer, config };
+-    stack.harness = harness;
+-    await harness.app.ready();
++  if (!harnessModule) return stack; // describeE2E skips; nothing to start
++  stack.api = harnessModule;
++  // Registers apps/api's own beforeAll (build + ready) and afterAll (close),
++  // which run before and after the hooks below.
++  const harness = harnessModule.useApp();
++  stack.harness = harness;
+ 
++  beforeAll(async () => {
+     await harness.app.listen({ port: 0, host: "127.0.0.1" });
+     const address = harness.app.server.address();
+     const port = typeof address === "object" && address ? address.port : 0;
+@@ -204,11 +206,6 @@ export function useStack(): Stack {
+ 
+   afterAll(async () => {
+     await stack.cortex?.stop();
+-    if (stack.harness) {
+-      const { clearRoleCache } = await import("../../apps/api/src/authorization/services/authorization.service");
+-      clearRoleCache();
+-      await stack.harness.app.close();
+-    }
+   });
+ 
+   return stack;
+diff --git a/e2e/vitest.config.ts b/e2e/vitest.config.ts
+index 0c76042..bd5e203 100644
+--- a/e2e/vitest.config.ts
++++ b/e2e/vitest.config.ts
+@@ -1,7 +1,15 @@
+ import path from "node:path";
+ 
++import { config as loadEnv } from "dotenv";
+ import { defineConfig } from "vitest/config";
+ 
++// apps/api's environment, the way its own vitest config loads it: apps/api/.env, then the
++// Floci-generated apps/api/.env.floci (the AWS emulator's DATABASE_URL and resource ids)
++// overriding it. Variables already set, as in CI, are not overridden by .env.
++const apiDir = path.resolve(__dirname, "../apps/api");
++loadEnv({ path: path.join(apiDir, ".env"), quiet: true });
++loadEnv({ path: path.join(apiDir, ".env.floci"), override: true, quiet: true });
++
+ export default defineConfig({
+   resolve: {
+     // apps/web's own path alias, so its route handlers import as they do under Next.
+-- 
+2.47.1.windows.2
+

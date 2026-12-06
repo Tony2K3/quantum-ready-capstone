@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  node-apps:
+    name: Lint, typecheck, test, build (${{ matrix.app }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [web, api]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint --workspace=apps/${{ matrix.app }} --if-present
+
+      - name: Typecheck
+        run: npm run typecheck --workspace=apps/${{ matrix.app }} --if-present
+
+      - name: Test
+        run: npm run test --workspace=apps/${{ matrix.app }} --if-present
+
+      - name: Build
+        run: npm run build --workspace=apps/${{ matrix.app }} --if-present
+
+  decision-cortex:
+    name: Lint, typecheck, test (decision-cortex, Python)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/decision-cortex
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: apps/decision-cortex/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install ruff mypy pytest
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Typecheck (mypy)
+        run: mypy src --ignore-missing-imports
+
+      - name: Test (pytest)
+        run: pytest
+
+  # The AI end-to-end suite: real apps/api, the real decision-cortex process and the apps/web
+  # chat proxy (see e2e/README.md). Standalone here because this branch's CI has no AWS emulator.
+  # Once the Floci CI (feature/upgrade-ci) is on main, drop this job and run the same suite as extra
+  # steps in its `tests` job, which already migrates and seeds the emulator's database
+  # (e2e/README.md has the exact steps, verified against Floci).
+  e2e:
+    name: End-to-end (apps/web proxy + apps/api + decision-cortex)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: quantinnel_e2e
+          POSTGRES_USER: quantinnel
+          POSTGRES_PASSWORD: ci-only-password
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U quantinnel -d quantinnel_e2e"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://quantinnel:ci-only-password@127.0.0.1:5432/quantinnel_e2e
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: apps/decision-cortex/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          python -m pip install -r apps/decision-cortex/requirements.txt
+
+      - name: Migrate and seed the database
+        run: |
+          npm run db:migrate --workspace=apps/api
+          npm run db:seed --workspace=apps/api
+
+      - name: Typecheck the e2e suite
+        run: npm run typecheck:e2e
+
+      - name: End-to-end tests
+        env:
+          E2E_PYTHON: python
+        run: npm run test:e2e

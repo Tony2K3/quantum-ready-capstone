@@ -1,0 +1,894 @@
+From 0df7aaa2ee744c0f16131f93c384ccc8a9991dcb Mon Sep 17 00:00:00 2001
+From: russell habib <russell.p.habib@gmail.com>
+Date: Sat, 5 Dec 2026 13:44:46 -0800
+Subject: [PATCH] Let the chat assistant call the MCP connector tools
+
+The assistant can now look up BlueDolphin/LeanIX data through the MCP
+connector server's tools while answering. The MCP server itself is
+unchanged and still runs standalone with `python -m src.main mcp`.
+
+- src/chat/tools.py: calls the MCP server in-process (FastMCP list_tools /
+  call_tool), so the assistant gets the same tools, schemas and validation
+  an MCP client does. Read-only tools by default; export_csv is excluded.
+  Connectors run on one long-lived event loop so caches and circuit
+  breakers behave as in the MCP server. Tool failures go back to the model
+  as error results; large results are truncated.
+- LLM layer: provider-neutral tool loop in LLMProvider.respond (capped
+  rounds, then a forced final answer), with tool calling in the Anthropic
+  and OpenAI-compatible adapters. Providers without tool support (echo)
+  behave exactly as before.
+- Sessions return tools_used; the web assistant shows which data a reply
+  looked up.
+- Config: CHAT_TOOLS, CHAT_MCP_TOOLS, CHAT_TOOL_MAX_ROUNDS,
+  CHAT_TOOL_RESULT_MAX_CHARS, CHAT_TOOL_TIMEOUT_SECONDS.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ apps/decision-cortex/README.md                |  18 +-
+ apps/decision-cortex/src/chat/app.py          |   3 +-
+ apps/decision-cortex/src/chat/config.py       |  22 ++
+ apps/decision-cortex/src/chat/llm/__init__.py |   4 +-
+ .../decision-cortex/src/chat/llm/anthropic.py |  52 +++-
+ apps/decision-cortex/src/chat/llm/base.py     |  77 ++++++
+ .../src/chat/llm/openai_compat.py             |  55 ++++-
+ apps/decision-cortex/src/chat/sessions.py     |  14 +-
+ apps/decision-cortex/src/chat/tools.py        | 106 +++++++++
+ apps/decision-cortex/tests/chat/test_tools.py | 225 ++++++++++++++++++
+ .../components/app/AssessmentAssistant.tsx    |  27 ++-
+ apps/web/lib/chat.ts                          |   2 +
+ 12 files changed, 582 insertions(+), 23 deletions(-)
+ create mode 100644 apps/decision-cortex/src/chat/tools.py
+ create mode 100644 apps/decision-cortex/tests/chat/test_tools.py
+
+diff --git a/apps/decision-cortex/README.md b/apps/decision-cortex/README.md
+index c6da105..3429af2 100644
+--- a/apps/decision-cortex/README.md
++++ b/apps/decision-cortex/README.md
+@@ -245,7 +245,8 @@ All chat code lives in `src/chat/`, with its tests in `tests/chat/`.
+ | `src/chat/auth.py` | Turns the request's bearer JWT into a user id: verifies apps/api's session JWT (or asks `apps/api`, or the `dev` stand-in) |
+ | `src/chat/sessions.py` | Lifecycle (create / close / reopen / expire / delete), ownership checks, the chat turn, and summarizing trimmed history |
+ | `src/chat/context.py` | Fits history into a token budget (system prompt plus the newest messages) |
+-| `src/chat/llm/` | Provider-agnostic LLM layer: `base.py` interface, one adapter per API style, registry in `__init__.py` |
++| `src/chat/llm/` | Provider-agnostic LLM layer: `base.py` interface and tool loop, one adapter per API style, registry in `__init__.py` |
++| `src/chat/tools.py` | The MCP connector tools the assistant may call (see [Assistant tools](#assistant-tools-mcp-connectors)) |
+ | `src/chat/app.py` | REST API |
+ | `src/main.py` | Service entry point: `python -m src.main` runs the chat app, `python -m src.main mcp` the MCP connector server |
+ 
+@@ -281,13 +282,24 @@ In `jwt` mode a revoked-but-unexpired token is still accepted if someone calls d
+ - `DELETE /api/sessions/{id}` deletes a session
+ - `POST /api/sessions/{id}/messages` sends `{"content": ...}` and returns the user message, the reply, and context stats (`tokens`, `summarized`, `dropped`). While a reply is being generated the session is locked: a second send returns 409 until the first finishes. The lock lives in the database, so it holds across server processes, and it lapses on its own if a worker dies mid-reply.
+ 
++### Assistant tools (MCP connectors)
++
++The assistant can call the [MCP connector server](#mcp-connector-server)'s tools while answering, so "which applications do we have?" or "what depends on the Payments Gateway?" is answered from BlueDolphin and LeanIX data rather than guessed. That is a side use: the MCP server's main job (feeding the roadmap generator and other MCP clients) is unchanged, and it still runs on its own with `python -m src.main mcp`.
++
++- `src/chat/tools.py` calls the MCP server in-process (`FastMCP.list_tools` / `call_tool`): the same tool list, descriptions, input schemas and validation an MCP client sees over stdio, without running a second process. The connectors get one long-lived event loop, so their caches and circuit breakers work as they do in the MCP server.
++- Read-only tools only by default: `fetch_nodes`, `fetch_applications`, `fetch_edges`, `health_check`. `export_csv` writes files on the server, so it isn't offered.
++- Needs a provider with tool use (`anthropic`, `openai`). With `echo` or a custom provider without `supports_tools`, chat works as before and no tools are offered.
++- The model can make up to `CHAT_TOOL_MAX_ROUNDS` rounds of calls per reply. A tool failure, timeout or bad argument goes back to the model as an error result instead of failing the turn. Results are cut to `CHAT_TOOL_RESULT_MAX_CHARS`, so set `CHAT_CONTEXT_MAX_TOKENS` to the model's real window.
++- Only the conversation is stored. The tool transcript isn't, but `POST /api/sessions/{id}/messages` returns `tools_used`, and the web UI shows a "[data] Looked up …" line under that reply.
++- The connector data is not scoped per organization: every user with `ai:invoke` sees whatever BlueDolphin/LeanIX workspace the server is configured for. That's fine for one customer per deployment; multi-tenant use needs per-org connector credentials first.
++
+ ### Context window
+ 
+ Each request carries the system prompt plus the newest messages that fit `CHAT_CONTEXT_MAX_TOKENS` (minus the reply reserve). Messages that no longer fit are folded by the model into a running summary that's stored on the session and appended to the system prompt, so long chats keep their earlier facts and decisions. The full history is always kept in the database. If the summary call fails the reply still goes ahead, just without the newest summary.
+ 
+ ### Config (env vars)
+ 
+-`CHAT_DATABASE_URL` (default `postgresql://chat:chat@localhost:5432/chat`), `CHAT_SESSION_TTL_SECONDS` (default 24h idle, then expired), `CHAT_CONTEXT_MAX_TOKENS`, `CHAT_CONTEXT_RESERVED_FOR_REPLY` (also used as the reply's `max_tokens`), `CHAT_SUMMARY_MAX_TOKENS` (default 512), `CHAT_ENV` (`production` makes a missing/short JWT secret fatal), `CHAT_AUTH_PROVIDER` (`jwt`, `api` or `dev`), `CHAT_AUTH_JWT_SECRET` (or `SESSION_JWT_SECRET`), `CHAT_AUTH_SESSION_COOKIE` (default `qi_session`, for `api` mode), `CHAT_AUTH_API_URL` (default `http://localhost:3001`, apps/api's local port), `CHAT_AUTH_TIMEOUT_SECONDS` (default 5), `CHAT_SESSION_LOCK_SECONDS` (how long a reply lock can be held; default 4× the LLM timeout + 30s), `CHAT_SYSTEM_PROMPT` (defaults to the QuantumReady assistant prompt in `src/chat/config.py`).
++`CHAT_DATABASE_URL` (default `postgresql://chat:chat@localhost:5432/chat`), `CHAT_SESSION_TTL_SECONDS` (default 24h idle, then expired), `CHAT_CONTEXT_MAX_TOKENS`, `CHAT_CONTEXT_RESERVED_FOR_REPLY` (also used as the reply's `max_tokens`), `CHAT_SUMMARY_MAX_TOKENS` (default 512), `CHAT_ENV` (`production` makes a missing/short JWT secret fatal), `CHAT_AUTH_PROVIDER` (`jwt`, `api` or `dev`), `CHAT_AUTH_JWT_SECRET` (or `SESSION_JWT_SECRET`), `CHAT_AUTH_SESSION_COOKIE` (default `qi_session`, for `api` mode), `CHAT_AUTH_API_URL` (default `http://localhost:3001`, apps/api's local port), `CHAT_AUTH_TIMEOUT_SECONDS` (default 5), `CHAT_SESSION_LOCK_SECONDS` (how long a reply lock can be held; default 4× the LLM timeout + 30s), `CHAT_SYSTEM_PROMPT` (defaults to the QuantumReady assistant prompt in `src/chat/config.py`), `CHAT_TOOLS` (`mcp` default, or `none`), `CHAT_MCP_TOOLS` (comma-separated allowlist; default the four read-only tools), `CHAT_TOOL_MAX_ROUNDS` (default 5), `CHAT_TOOL_RESULT_MAX_CHARS` (default 12000), `CHAT_TOOL_TIMEOUT_SECONDS` (default 30).
+ 
+ ### Connecting an LLM
+ 
+@@ -317,7 +329,7 @@ set CHAT_LLM_API_KEY=...
+ 
+ ### Adding a provider
+ 
+-Subclass `LLMProvider` (`src/chat/llm/base.py`) and implement `complete(messages, max_tokens) -> str`. `messages` is always the neutral `[{"role": "system"|"user"|"assistant", "content": ...}]` list, system first; the adapter converts it to its API's format. Optionally override `count_tokens` with the model's real tokenizer so context trimming is accurate. Then either add it to `PROVIDERS` in `src/chat/llm/__init__.py` or point `CHAT_LLM_PROVIDER` at it (`mypkg.bedrock:BedrockProvider`). The constructor receives `model`, `base_url`, `api_key` and `timeout` keyword args.
++Subclass `LLMProvider` (`src/chat/llm/base.py`) and implement `complete(messages, max_tokens) -> str`. For tool use, also set `supports_tools = True` and implement `complete_turn(messages, max_tokens, tools) -> Turn`; the base class runs the tool loop. `messages` is always the neutral `[{"role": "system"|"user"|"assistant", "content": ...}]` list, system first; the adapter converts it to its API's format. Optionally override `count_tokens` with the model's real tokenizer so context trimming is accurate. Then either add it to `PROVIDERS` in `src/chat/llm/__init__.py` or point `CHAT_LLM_PROVIDER` at it (`mypkg.bedrock:BedrockProvider`). The constructor receives `model`, `base_url`, `api_key` and `timeout` keyword args.
+ 
+ Also set `CHAT_CONTEXT_MAX_TOKENS` to the model's context window. A failed LLM call returns HTTP 502; the user's message stays saved.
+ 
+diff --git a/apps/decision-cortex/src/chat/app.py b/apps/decision-cortex/src/chat/app.py
+index 973e104..258fbc6 100644
+--- a/apps/decision-cortex/src/chat/app.py
++++ b/apps/decision-cortex/src/chat/app.py
+@@ -8,9 +8,10 @@ from .auth import get_authenticator
+ from .llm import LLMError, get_provider
+ from .sessions import SessionError, SessionService
+ from .storage import get_store
++from .tools import get_toolbox
+ 
+ store = get_store()
+-service = SessionService(store, get_provider())
++service = SessionService(store, get_provider(), get_toolbox())
+ auth = get_authenticator()
+ 
+ 
+diff --git a/apps/decision-cortex/src/chat/config.py b/apps/decision-cortex/src/chat/config.py
+index a914b3c..20dff9a 100644
+--- a/apps/decision-cortex/src/chat/config.py
++++ b/apps/decision-cortex/src/chat/config.py
+@@ -68,6 +68,28 @@ LLM_BASE_URL = os.getenv("CHAT_LLM_BASE_URL", "")
+ LLM_API_KEY = os.getenv("CHAT_LLM_API_KEY", "")
+ LLM_TIMEOUT_SECONDS = float(os.getenv("CHAT_LLM_TIMEOUT_SECONDS", "60"))
+ 
++# Tools the assistant may call while answering (see tools.py). "mcp" offers the
++# MCP connector server's tools (BlueDolphin + LeanIX data); "none" turns tools off.
++# Used only with a provider that supports tool use (anthropic, openai).
++TOOLS = os.getenv("CHAT_TOOLS", "mcp")
++# Read-only by default: export_csv writes files on the server.
++MCP_TOOLS = [t.strip() for t in os.getenv(
++    "CHAT_MCP_TOOLS", "fetch_nodes,fetch_applications,fetch_edges,health_check"
++).split(",") if t.strip()]
++TOOL_MAX_ROUNDS = int(os.getenv("CHAT_TOOL_MAX_ROUNDS", "5"))
++# Tool results are cut to this size before they reach the model.
++TOOL_RESULT_MAX_CHARS = int(os.getenv("CHAT_TOOL_RESULT_MAX_CHARS", "12000"))
++TOOL_TIMEOUT_SECONDS = float(os.getenv("CHAT_TOOL_TIMEOUT_SECONDS", "30"))
++
++TOOLS_PROMPT = """\
++You can look up this organization's enterprise-architecture data (applications, \
++data objects, interfaces, IT components, business capabilities and how they \
++connect, from BlueDolphin and LeanIX) with your tools. When a question is about \
++their own landscape, use the tools instead of guessing, and base the answer on \
++what they return. If a result's `mode` says a source is "sample", say the answer \
++is based on sample data. If a source failed (`sources_failed`), say which data \
++is missing."""
++
+ # While a reply is being generated the session is locked against a second send.
+ # The lock lapses on its own after this long, in case a worker dies mid-reply.
+ SESSION_LOCK_SECONDS = int(os.getenv("CHAT_SESSION_LOCK_SECONDS", str(int(LLM_TIMEOUT_SECONDS * 4 + 30))))
+diff --git a/apps/decision-cortex/src/chat/llm/__init__.py b/apps/decision-cortex/src/chat/llm/__init__.py
+index 3107a62..4244bc3 100644
+--- a/apps/decision-cortex/src/chat/llm/__init__.py
++++ b/apps/decision-cortex/src/chat/llm/__init__.py
+@@ -9,7 +9,7 @@ import importlib
+ 
+ from .. import config
+ from .anthropic import AnthropicProvider
+-from .base import LLMError, LLMProvider
++from .base import LLMError, LLMProvider, Reply, ToolCall, Turn
+ from .echo import EchoProvider
+ from .openai_compat import OpenAICompatibleProvider
+ 
+@@ -44,4 +44,4 @@ def get_provider() -> LLMProvider:
+     )
+ 
+ 
+-__all__ = ["PROVIDERS", "LLMError", "LLMProvider", "get_provider", "register"]
++__all__ = ["PROVIDERS", "LLMError", "LLMProvider", "Reply", "ToolCall", "Turn", "get_provider", "register"]
+diff --git a/apps/decision-cortex/src/chat/llm/anthropic.py b/apps/decision-cortex/src/chat/llm/anthropic.py
+index 5b26a21..7f1a27a 100644
+--- a/apps/decision-cortex/src/chat/llm/anthropic.py
++++ b/apps/decision-cortex/src/chat/llm/anthropic.py
+@@ -1,10 +1,12 @@
+-"""Adapter for Anthropic's Messages API."""
++"""Adapter for Anthropic's Messages API (text and tool use)."""
+ import httpx
+ 
+-from .base import LLMError, LLMProvider
++from .base import LLMError, LLMProvider, ToolCall, Turn
+ 
+ 
+ class AnthropicProvider(LLMProvider):
++    supports_tools = True
++
+     def __init__(self, model: str, base_url: str = "", api_key: str = "",
+                  timeout: float = 60, client: httpx.Client | None = None):
+         if not model:
+@@ -15,20 +17,58 @@ class AnthropicProvider(LLMProvider):
+         self.client = client or httpx.Client(timeout=timeout, headers=headers)
+ 
+     def complete(self, messages: list[dict], max_tokens: int) -> str:
++        return self.complete_turn(messages, max_tokens, []).text
++
++    def complete_turn(self, messages: list[dict], max_tokens: int, tools: list[dict]) -> Turn:
+         system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+-        turns = [m for m in messages if m["role"] != "system"]
++        turns = _to_anthropic([m for m in messages if m["role"] != "system"])
+         # The API requires the conversation to start with a user turn; context
+         # trimming can leave an assistant message first.
+         while turns and turns[0]["role"] != "user":
+             turns.pop(0)
+ 
+-        payload = {"model": self.model, "max_tokens": max_tokens, "messages": turns}
++        payload: dict = {"model": self.model, "max_tokens": max_tokens, "messages": turns}
+         if system:
+             payload["system"] = system
++        if tools:
++            payload["tools"] = [
++                {"name": t["name"], "description": t["description"], "input_schema": t["input_schema"]}
++                for t in tools
++            ]
+         try:
+             resp = self.client.post(self.url, json=payload)
+             resp.raise_for_status()
+             blocks = resp.json()["content"]
+-            return "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+-        except (httpx.HTTPError, KeyError, ValueError) as e:
++            text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
++            calls = [
++                ToolCall(id=b["id"], name=b["name"], arguments=b.get("input") or {})
++                for b in blocks if b.get("type") == "tool_use"
++            ]
++            return Turn(text, calls)
++        except (httpx.HTTPError, KeyError, ValueError, TypeError) as e:
+             raise LLMError(f"Anthropic request failed: {e}") from e
++
++
++def _to_anthropic(messages: list[dict]) -> list[dict]:
++    """Neutral messages -> Anthropic turns. Tool results ride in a user turn."""
++    out: list[dict] = []
++    for m in messages:
++        if m["role"] == "tool":
++            block = {"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": m["content"]}
++            if m.get("is_error"):
++                block["is_error"] = True
++            # Results for one assistant turn go together in a single user turn.
++            if out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list):
++                out[-1]["content"].append(block)
++            else:
++                out.append({"role": "user", "content": [block]})
++        elif m["role"] == "assistant" and m.get("tool_calls"):
++            content: list[dict] = [{"type": "text", "text": m["content"]}] if m.get("content") else []
++            content += [
++                {"type": "tool_use", "id": c.id, "name": c.name, "input": c.arguments}
++                for c in m["tool_calls"]
++            ]
++            out.append({"role": "assistant", "content": content})
++        else:
++            out.append({"role": m["role"], "content": m["content"]})
++    return out
+diff --git a/apps/decision-cortex/src/chat/llm/base.py b/apps/decision-cortex/src/chat/llm/base.py
+index 1af646a..429f466 100644
+--- a/apps/decision-cortex/src/chat/llm/base.py
++++ b/apps/decision-cortex/src/chat/llm/base.py
+@@ -1,18 +1,59 @@
+ """The contract every LLM adapter implements."""
++from __future__ import annotations
++
++import json
++import logging
++from dataclasses import dataclass, field
++from typing import TYPE_CHECKING
++
+ from ..context import estimate_tokens
+ 
++if TYPE_CHECKING:
++    from ..tools import ToolBox
++
++log = logging.getLogger(__name__)
++
+ 
+ class LLMError(Exception):
+     """Raised when a provider call fails (network, auth, bad response)."""
+ 
+ 
++@dataclass
++class ToolCall:
++    id: str
++    name: str
++    arguments: dict
++
++
++@dataclass
++class Turn:
++    """One model response: some text, and possibly tools it wants run."""
++    text: str = ""
++    tool_calls: list[ToolCall] = field(default_factory=list)
++
++
++@dataclass
++class Reply:
++    """The final answer to a user message, after any tool calls."""
++    text: str
++    tools_used: list[str] = field(default_factory=list)
++
++
+ class LLMProvider:
+     """Subclass this to connect a new model.
+ 
+     `messages` is provider-neutral: [{"role": "system"|"user"|"assistant",
+     "content": str}], system first. Adapters translate it to their API's format.
++
++    Tool use (optional): set `supports_tools = True` and implement
++    `complete_turn`. During a tool loop the neutral list also carries
++      {"role": "assistant", "content": str, "tool_calls": [ToolCall, ...]}
++      {"role": "tool", "tool_call_id": str, "name": str, "content": str, "is_error": bool}
++    which the adapter translates too. `respond` runs the loop; adapters don't.
+     """
+ 
++    supports_tools = False
++
+     def __init__(self, model: str = "", base_url: str = "", api_key: str = "",
+                  timeout: float = 60) -> None:
+         """get_provider() passes these from config; adapters take what they need."""
+@@ -20,6 +61,42 @@ class LLMProvider:
+     def complete(self, messages: list[dict], max_tokens: int) -> str:
+         raise NotImplementedError
+ 
++    def complete_turn(self, messages: list[dict], max_tokens: int, tools: list[dict]) -> Turn:
++        """One call with tools offered. `tools` are {"name", "description", "input_schema"}."""
++        raise NotImplementedError
++
++    def respond(self, messages: list[dict], max_tokens: int,
++                tools: ToolBox | None = None, max_rounds: int = 5) -> Reply:
++        """Answer the conversation, letting the model call tools along the way."""
++        specs = tools.specs() if tools else []
++        if not specs or not self.supports_tools:
++            return Reply(self.complete(messages, max_tokens))
++
++        assert tools is not None
++        convo = list(messages)
++        used: list[str] = []
++        for _ in range(max_rounds):
++            turn = self.complete_turn(convo, max_tokens, specs)
++            if not turn.tool_calls:
++                return Reply(turn.text, used)
++            convo.append({"role": "assistant", "content": turn.text, "tool_calls": turn.tool_calls})
++            for call in turn.tool_calls:
++                used.append(call.name)
++                result, is_error = tools.call(call.name, call.arguments)
++                convo.append({
++                    "role": "tool", "tool_call_id": call.id, "name": call.name,
++                    "content": result, "is_error": is_error,
++                })
++
++        # Still asking for tools after max_rounds: make it answer with what it has.
++        log.warning("Tool loop hit %s rounds; asking for a final answer without tools", max_rounds)
++        convo.append({"role": "user", "content": "Answer now using the information gathered so far."})
++        return Reply(self.complete_turn(convo, max_tokens, []).text, used)
++
+     def count_tokens(self, text: str) -> int:
+         # Override with the model's real tokenizer when one is available.
+         return estimate_tokens(text)
++
++
++def arguments_json(arguments: dict) -> str:
++    return json.dumps(arguments, separators=(",", ":"))
+diff --git a/apps/decision-cortex/src/chat/llm/openai_compat.py b/apps/decision-cortex/src/chat/llm/openai_compat.py
+index c190563..9aea9a8 100644
+--- a/apps/decision-cortex/src/chat/llm/openai_compat.py
++++ b/apps/decision-cortex/src/chat/llm/openai_compat.py
+@@ -1,15 +1,20 @@
+-"""Adapter for any OpenAI-compatible /chat/completions endpoint.
++"""Adapter for any OpenAI-compatible /chat/completions endpoint (text and tool use).
+ 
+ Covers OpenAI, Azure OpenAI (via base_url), Ollama, vLLM, LM Studio, llama.cpp
+ server, Groq, Together, Mistral, DeepSeek, OpenRouter, Gemini's OpenAI-compatible
+-endpoint, etc. — just point base_url at the service.
++endpoint, etc. — just point base_url at the service. Tool use needs a model and
++server that support OpenAI-style function calling.
+ """
++import json
++
+ import httpx
+ 
+-from .base import LLMError, LLMProvider
++from .base import LLMError, LLMProvider, ToolCall, Turn, arguments_json
+ 
+ 
+ class OpenAICompatibleProvider(LLMProvider):
++    supports_tools = True
++
+     def __init__(self, model: str, base_url: str = "", api_key: str = "",
+                  timeout: float = 60, client: httpx.Client | None = None):
+         if not model:
+@@ -20,10 +25,48 @@ class OpenAICompatibleProvider(LLMProvider):
+         self.client = client or httpx.Client(timeout=timeout, headers=headers)
+ 
+     def complete(self, messages: list[dict], max_tokens: int) -> str:
+-        payload = {"model": self.model, "messages": messages, "max_tokens": max_tokens}
++        return self.complete_turn(messages, max_tokens, []).text
++
++    def complete_turn(self, messages: list[dict], max_tokens: int, tools: list[dict]) -> Turn:
++        payload: dict = {"model": self.model, "messages": _to_openai(messages), "max_tokens": max_tokens}
++        if tools:
++            payload["tools"] = [
++                {"type": "function", "function": {
++                    "name": t["name"], "description": t["description"], "parameters": t["input_schema"],
++                }}
++                for t in tools
++            ]
+         try:
+             resp = self.client.post(self.url, json=payload)
+             resp.raise_for_status()
+-            return resp.json()["choices"][0]["message"]["content"] or ""
+-        except (httpx.HTTPError, KeyError, IndexError, ValueError) as e:
++            message = resp.json()["choices"][0]["message"]
++            calls = []
++            for c in message.get("tool_calls") or []:
++                fn = c["function"]
++                try:
++                    args = json.loads(fn.get("arguments") or "{}")
++                except ValueError:
++                    args = {"_unparseable_arguments": fn.get("arguments")}
++                calls.append(ToolCall(id=c["id"], name=fn["name"], arguments=args if isinstance(args, dict) else {}))
++            return Turn(message.get("content") or "", calls)
++        except (httpx.HTTPError, KeyError, IndexError, ValueError, TypeError) as e:
+             raise LLMError(f"OpenAI-compatible request failed: {e}") from e
++
++
++def _to_openai(messages: list[dict]) -> list[dict]:
++    out = []
++    for m in messages:
++        if m["role"] == "tool":
++            out.append({"role": "tool", "tool_call_id": m["tool_call_id"], "content": m["content"]})
++        elif m["role"] == "assistant" and m.get("tool_calls"):
++            out.append({
++                "role": "assistant",
++                "content": m.get("content") or None,
++                "tool_calls": [
++                    {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": arguments_json(c.arguments)}}
++                    for c in m["tool_calls"]
++                ],
++            })
++        else:
++            out.append({"role": m["role"], "content": m["content"]})
++    return out
+diff --git a/apps/decision-cortex/src/chat/sessions.py b/apps/decision-cortex/src/chat/sessions.py
+index e25839e..66645d9 100644
+--- a/apps/decision-cortex/src/chat/sessions.py
++++ b/apps/decision-cortex/src/chat/sessions.py
+@@ -6,6 +6,7 @@ from . import config
+ from .context import ContextWindow, build_context
+ from .llm import LLMError, LLMProvider
+ from .storage import Store
++from .tools import ToolBox
+ 
+ log = logging.getLogger(__name__)
+ 
+@@ -25,9 +26,11 @@ class SessionError(Exception):
+ 
+ 
+ class SessionService:
+-    def __init__(self, store: Store, llm: LLMProvider):
++    def __init__(self, store: Store, llm: LLMProvider, tools: ToolBox | None = None):
+         self.store = store
+         self.llm = llm
++        # Tools only matter if the model can call them.
++        self.tools = tools if tools is not None and llm.supports_tools else None
+ 
+     def create(self, user_id: str, title: str | None = None, metadata: dict | None = None) -> dict:
+         return self.store.create_session(user_id, title or "New chat", metadata)
+@@ -81,8 +84,10 @@ class SessionService:
+                 self.store.update_session(sid, title=content[:40])
+ 
+             ctx, summarized = self._context(sid)
+-            reply = self.llm.complete(ctx.messages, max_tokens=config.CONTEXT_RESERVED_FOR_REPLY)
+-            assistant_msg = self.store.add_message(sid, "assistant", reply, self.llm.count_tokens(reply))
++            reply = self.llm.respond(
++                ctx.messages, config.CONTEXT_RESERVED_FOR_REPLY, self.tools, config.TOOL_MAX_ROUNDS,
++            )
++            assistant_msg = self.store.add_message(sid, "assistant", reply.text, self.llm.count_tokens(reply.text))
+         finally:
+             self.store.unlock_session(sid)
+ 
+@@ -90,6 +95,7 @@ class SessionService:
+             "user": user_msg,
+             "assistant": assistant_msg,
+             "context": {"tokens": ctx.token_count, "dropped": ctx.dropped, "summarized": summarized},
++            "tools_used": reply.tools_used,
+         }
+ 
+     # --- context window ---------------------------------------------------
+@@ -127,6 +133,8 @@ class SessionService:
+ 
+     def _build(self, summary: str, history: list[dict]) -> ContextWindow:
+         system = config.SYSTEM_PROMPT
++        if self.tools:
++            system += f"\n\n{config.TOOLS_PROMPT}"
+         if summary:
+             system += f"\n\n{SUMMARY_HEADER}\n{summary}"
+         return build_context(
+diff --git a/apps/decision-cortex/src/chat/tools.py b/apps/decision-cortex/src/chat/tools.py
+new file mode 100644
+index 0000000..b31d9dd
+--- /dev/null
++++ b/apps/decision-cortex/src/chat/tools.py
+@@ -0,0 +1,106 @@
++"""Tools the assistant can call while answering.
++
++The assistant's tools come from the MCP connector server (src/connectors/tools.py):
++the same tool list, descriptions, input schemas and validation an MCP client
++gets over stdio, called in-process so the chat backend doesn't have to run
++and supervise a second process. The MCP server itself is unchanged and still
++runs on its own with `python -m src.main mcp`.
++
++CHAT_TOOLS picks the source ("mcp" or "none"), and CHAT_MCP_TOOLS which tools
++the assistant may use. The default is the read-only ones; export_csv writes
++files on the server and is left out.
++"""
++from __future__ import annotations
++
++import asyncio
++import json
++import logging
++import threading
++from collections.abc import Coroutine
++from typing import Any
++
++from . import config
++
++log = logging.getLogger(__name__)
++
++
++class ToolBox:
++    def specs(self) -> list[dict]:
++        """[{"name", "description", "input_schema"}] for the tools on offer."""
++        raise NotImplementedError
++
++    def call(self, name: str, arguments: dict) -> tuple[str, bool]:
++        """Run a tool. Returns (result text, is_error); never raises for a tool failure."""
++        raise NotImplementedError
++
++
++class McpToolBox(ToolBox):
++    """The MCP connector server's tools, called in-process."""
++
++    def __init__(self, server: Any, allowed: set[str], max_chars: int, timeout: float):
++        self.server = server
++        self.allowed = allowed
++        self.max_chars = max_chars
++        self.timeout = timeout
++        # The connectors are async and keep state (caches, circuit breakers)
++        # between calls, so they get one long-lived event loop of their own
++        # rather than a fresh loop per request from FastAPI's worker threads.
++        self._loop = asyncio.new_event_loop()
++        threading.Thread(target=self._loop.run_forever, name="mcp-tools", daemon=True).start()
++        self._specs: list[dict] | None = None
++
++    def _run(self, coro: Coroutine[Any, Any, Any]) -> Any:
++        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(self.timeout)
++
++    def specs(self) -> list[dict]:
++        if self._specs is None:
++            tools = self._run(self.server.list_tools())
++            self._specs = [
++                {"name": t.name, "description": t.description or "", "input_schema": t.inputSchema}
++                for t in tools if t.name in self.allowed
++            ]
++            missing = self.allowed - {s["name"] for s in self._specs}
++            if missing:
++                log.warning("CHAT_MCP_TOOLS names tools the MCP server doesn't have: %s", sorted(missing))
++        return self._specs
++
++    def call(self, name: str, arguments: dict) -> tuple[str, bool]:
++        if name not in {s["name"] for s in self.specs()}:
++            return f"Tool {name!r} is not available.", True
++        try:
++            result = self._run(self.server.call_tool(name, arguments or {}))
++        except TimeoutError:
++            log.warning("MCP tool %s timed out after %ss", name, self.timeout)
++            return f"Tool {name} timed out.", True
++        except Exception as e:  # noqa: BLE001 - a tool failure is told to the model, not a failed chat turn
++            log.warning("MCP tool %s failed: %s", name, e)
++            return f"Tool {name} failed: {e}", True
++        return self._truncate(_result_text(result)), False
++
++    def _truncate(self, text: str) -> str:
++        if len(text) <= self.max_chars:
++            return text
++        return text[: self.max_chars] + f"\n[truncated: {len(text) - self.max_chars} more characters. Narrow the query, e.g. with a type filter.]"
++
++
++def _result_text(result: Any) -> str:
++    """FastMCP returns content blocks, or (content blocks, structured output)."""
++    if isinstance(result, tuple):
++        content, structured = result
++        if structured is not None:
++            return json.dumps(structured, default=str)
++        result = content
++    if isinstance(result, dict):
++        return json.dumps(result, default=str)
++    parts = [getattr(block, "text", None) for block in result or []]
++    return "\n".join(p for p in parts if p)
++
++
++def get_toolbox() -> ToolBox | None:
++    if config.TOOLS == "none":
++        return None
++    if config.TOOLS == "mcp":
++        from src.connectors.tools import mcp
++
++        return McpToolBox(mcp, set(config.MCP_TOOLS), config.TOOL_RESULT_MAX_CHARS, config.TOOL_TIMEOUT_SECONDS)
++    raise ValueError(f"Unknown CHAT_TOOLS {config.TOOLS!r}; choose 'mcp' or 'none'")
+diff --git a/apps/decision-cortex/tests/chat/test_tools.py b/apps/decision-cortex/tests/chat/test_tools.py
+new file mode 100644
+index 0000000..d4393af
+--- /dev/null
++++ b/apps/decision-cortex/tests/chat/test_tools.py
+@@ -0,0 +1,225 @@
++"""The assistant calling the MCP connector server's tools."""
++import json
++
++import httpx
++import pytest
++
++from src.chat import config
++from src.chat.llm import LLMProvider, Reply, ToolCall, Turn
++from src.chat.llm.anthropic import AnthropicProvider
++from src.chat.llm.echo import EchoProvider
++from src.chat.llm.openai_compat import OpenAICompatibleProvider
++from src.chat.sessions import SessionService
++from src.chat.storage import get_store
++from src.chat.tools import McpToolBox, ToolBox, get_toolbox
++from src.connectors.tools import mcp
++
++READ_ONLY = {"fetch_nodes", "fetch_applications", "fetch_edges", "health_check"}
++
++
++@pytest.fixture
++def toolbox():
++    return McpToolBox(mcp, READ_ONLY, max_chars=100_000, timeout=30)
++
++
++class StaticTools(ToolBox):
++    def __init__(self):
++        self.calls = []
++
++    def specs(self):
++        return [{"name": "lookup", "description": "Look something up", "input_schema": {"type": "object"}}]
++
++    def call(self, name, arguments):
++        self.calls.append((name, arguments))
++        return json.dumps({"answer": 42}), False
++
++
++class ScriptedLLM(LLMProvider):
++    """Plays back a list of Turns and records what it was sent."""
++    supports_tools = True
++
++    def __init__(self, turns):
++        self.turns = list(turns)
++        self.seen = []
++
++    def complete(self, messages, max_tokens):
++        return self.complete_turn(messages, max_tokens, []).text
++
++    def complete_turn(self, messages, max_tokens, tools):
++        self.seen.append((list(messages), tools))
++        return self.turns.pop(0)
++
++
++# --- the MCP server's tools, in-process ---------------------------------------
++
++def test_offers_the_mcp_servers_read_only_tools(toolbox):
++    specs = {s["name"]: s for s in toolbox.specs()}
++    assert set(specs) == READ_ONLY  # export_csv writes files, so it isn't offered
++    assert specs["fetch_nodes"]["input_schema"]["properties"]["node_type"]
++    assert "BlueDolphin" in specs["fetch_nodes"]["description"]
++
++
++def test_calls_a_tool_and_returns_its_json(toolbox):
++    text, is_error = toolbox.call("fetch_applications", {})
++    data = json.loads(text)
++    assert not is_error
++    assert data["count"] == len(data["applications"]) > 0
++    assert data["mode"] == {"bluedolphin": "sample", "leanix": "sample"}
++
++
++def test_filters_pass_through(toolbox):
++    text, _ = toolbox.call("fetch_nodes", {"node_type": "application"})
++    nodes = json.loads(text)["nodes"]
++    assert nodes and {n["node_type"] for n in nodes} == {"application"}
++
++
++@pytest.mark.parametrize("name, args", [
++    ("export_csv", {}),                   # exists on the server, not offered to the assistant
++    ("no_such_tool", {}),
++    ("fetch_nodes", {"node_type": 5}),    # fails the tool's own input validation
++])
++def test_bad_calls_come_back_as_errors_not_exceptions(toolbox, name, args):
++    text, is_error = toolbox.call(name, args)
++    assert is_error and text
++
++
++def test_big_results_are_truncated():
++    box = McpToolBox(mcp, READ_ONLY, max_chars=200, timeout=30)
++    text, is_error = box.call("fetch_nodes", {})
++    assert not is_error
++    assert text.startswith("{") and "[truncated:" in text
++
++
++def test_toolbox_selection(monkeypatch):
++    monkeypatch.setattr(config, "TOOLS", "none")
++    assert get_toolbox() is None
++    monkeypatch.setattr(config, "TOOLS", "mcp")
++    assert isinstance(get_toolbox(), McpToolBox)
++    monkeypatch.setattr(config, "TOOLS", "nope")
++    with pytest.raises(ValueError):
++        get_toolbox()
++
++
++# --- the tool loop ---------------------------------------------------------------
++
++def test_respond_runs_tools_then_answers():
++    tools = StaticTools()
++    llm = ScriptedLLM([
++        Turn("Let me check.", [ToolCall("c1", "lookup", {"q": "x"})]),
++        Turn("The answer is 42."),
++    ])
++    reply = llm.respond([{"role": "user", "content": "?"}], 100, tools)
++    assert reply == Reply("The answer is 42.", ["lookup"])
++    assert tools.calls == [("lookup", {"q": "x"})]
++    second_call_messages = llm.seen[1][0]
++    assert second_call_messages[-1] == {
++        "role": "tool", "tool_call_id": "c1", "name": "lookup", "content": '{"answer": 42}', "is_error": False,
++    }
++
++
++def test_respond_stops_a_runaway_tool_loop():
++    looping = Turn("", [ToolCall("c", "lookup", {})])
++    llm = ScriptedLLM([looping, looping, Turn("Best I can do.")])
++    reply = llm.respond([{"role": "user", "content": "?"}], 100, StaticTools(), max_rounds=2)
++    assert reply.text == "Best I can do."
++    assert llm.seen[-1][1] == []  # the last call offers no tools, so it has to answer
++
++
++def test_providers_without_tool_support_just_complete():
++    reply = EchoProvider().respond([{"role": "user", "content": "hi"}], 100, StaticTools())
++    assert reply.tools_used == [] and "hi" in reply.text
++
++
++# --- adapters: tool calls on the wire ----------------------------------------------
++
++def scripted_client(responses, seen):
++    def handler(request):
++        seen.append(json.loads(request.content))
++        return httpx.Response(200, json=responses.pop(0))
++    return httpx.Client(transport=httpx.MockTransport(handler))
++
++
++def test_anthropic_tool_use_round_trip():
++    seen = []
++    client = scripted_client([
++        {"content": [
++            {"type": "text", "text": "Checking."},
++            {"type": "tool_use", "id": "tu_1", "name": "lookup", "input": {"q": "x"}},
++        ]},
++        {"content": [{"type": "text", "text": "It's 42."}]},
++    ], seen)
++    llm = AnthropicProvider("claude-x", client=client)
++    reply = llm.respond([{"role": "system", "content": "sys"}, {"role": "user", "content": "?"}], 100, StaticTools())
++
++    assert reply == Reply("It's 42.", ["lookup"])
++    assert seen[0]["tools"] == [{"name": "lookup", "description": "Look something up", "input_schema": {"type": "object"}}]
++    assert seen[0]["system"] == "sys"
++    followup = seen[1]["messages"]
++    assert followup[1] == {"role": "assistant", "content": [
++        {"type": "text", "text": "Checking."},
++        {"type": "tool_use", "id": "tu_1", "name": "lookup", "input": {"q": "x"}},
++    ]}
++    assert followup[2] == {"role": "user", "content": [
++        {"type": "tool_result", "tool_use_id": "tu_1", "content": '{"answer": 42}'},
++    ]}
++
++
++def test_openai_tool_call_round_trip():
++    seen = []
++    client = scripted_client([
++        {"choices": [{"message": {"content": None, "tool_calls": [
++            {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": '{"q": "x"}'}},
++        ]}}]},
++        {"choices": [{"message": {"content": "It's 42."}}]},
++    ], seen)
++    llm = OpenAICompatibleProvider("gpt-x", client=client)
++    reply = llm.respond([{"role": "user", "content": "?"}], 100, StaticTools())
++
++    assert reply == Reply("It's 42.", ["lookup"])
++    assert seen[0]["tools"][0] == {"type": "function", "function": {
++        "name": "lookup", "description": "Look something up", "parameters": {"type": "object"},
++    }}
++    followup = seen[1]["messages"]
++    assert followup[1]["tool_calls"][0]["function"] == {"name": "lookup", "arguments": '{"q":"x"}'}
++    assert followup[2] == {"role": "tool", "tool_call_id": "call_1", "content": '{"answer": 42}'}
++
++
++def test_plain_completion_sends_no_tools():
++    seen = []
++    client = scripted_client([{"content": [{"type": "text", "text": "hi"}]}], seen)
++    assert AnthropicProvider("claude-x", client=client).complete([{"role": "user", "content": "?"}], 10) == "hi"
++    assert "tools" not in seen[0]
++
++
++# --- end to end through a chat session, with the real MCP tools ---------------------
++
++def test_chat_turn_uses_the_mcp_tools(tmp_path, toolbox):
++    store = get_store(f"sqlite:///{tmp_path / 'chat.db'}")
++    llm = ScriptedLLM([
++        Turn("", [ToolCall("c1", "fetch_applications", {})]),
++        Turn("You have 7 applications (sample data)."),
++    ])
++    service = SessionService(store, llm, toolbox)
++    sid = service.create("usr_a")["id"]
++
++    result = service.send("usr_a", sid, "How many applications do we have?")
++
++    assert result["tools_used"] == ["fetch_applications"]
++    assert result["assistant"]["content"] == "You have 7 applications (sample data)."
++    system_prompt, offered = llm.seen[0][0][0]["content"], llm.seen[0][1]
++    assert config.TOOLS_PROMPT in system_prompt
++    assert {t["name"] for t in offered} == READ_ONLY
++    tool_result = json.loads(llm.seen[1][0][-1]["content"])
++    assert tool_result["count"] == 7
++    # Only the conversation is stored, not the tool transcript.
++    assert [m["role"] for m in service.history("usr_a", sid)] == ["user", "assistant"]
++    store.close()
++
++
++def test_no_tools_prompt_when_the_model_cant_use_tools(tmp_path, toolbox):
++    store = get_store(f"sqlite:///{tmp_path / 'chat.db'}")
++    service = SessionService(store, EchoProvider(), toolbox)
++    assert service.tools is None
++    sid = service.create("usr_a")["id"]
++    assert service.send("usr_a", sid, "hi")["tools_used"] == []
++    store.close()
+diff --git a/apps/web/components/app/AssessmentAssistant.tsx b/apps/web/components/app/AssessmentAssistant.tsx
+index 8a6add9..4710455 100644
+--- a/apps/web/components/app/AssessmentAssistant.tsx
++++ b/apps/web/components/app/AssessmentAssistant.tsx
+@@ -28,7 +28,20 @@ const SUGGESTED_QUESTIONS = [
+   "What should executives hear?",
+ ];
+ 
+-type Line = { key: string; role: "user" | "assistant"; content: string; pending?: boolean };
++type Line = { key: string; role: "user" | "assistant"; content: string; pending?: boolean; tools?: string[] };
++
++// What each MCP connector tool looks up, in words a user recognises.
++const TOOL_LABELS: Record<string, string> = {
++  fetch_applications: "applications",
++  fetch_nodes: "architecture inventory",
++  fetch_edges: "dependencies",
++  health_check: "data source status",
++};
++
++function toolSummary(tools: string[]): string {
++  const labels = Array.from(new Set(tools.map((tool) => TOOL_LABELS[tool] ?? tool.replace(/_/g, " "))));
++  return `Looked up ${labels.join(", ")} from BlueDolphin and LeanIX`;
++}
+ 
+ function toLines(messages: ChatMessage[]): Line[] {
+   return messages
+@@ -145,7 +158,12 @@ export function AssessmentAssistant({ enabled = true }: { enabled?: boolean }) {
+         setLines((prev) => [
+           ...prev.filter((line) => line.key !== tempKey),
+           { key: String(reply.user.id), role: "user", content: reply.user.content },
+-          { key: String(reply.assistant.id), role: "assistant", content: reply.assistant.content },
++          {
++            key: String(reply.assistant.id),
++            role: "assistant",
++            content: reply.assistant.content,
++            tools: reply.tools_used,
++          },
+         ]);
+       } catch (err) {
+         fail(err);
+@@ -276,6 +294,11 @@ export function AssessmentAssistant({ enabled = true }: { enabled?: boolean }) {
+                     <p className="mt-2 whitespace-pre-wrap font-sans text-body leading-relaxed text-fg">
+                       {line.content}
+                     </p>
++                    {line.tools && line.tools.length > 0 && (
++                      <p className="mt-2 text-fg-subtle">
++                        <span className="text-accent/70">[data]</span> {toolSummary(line.tools)}
++                      </p>
++                    )}
+                   </div>
+                 ),
+               )
+diff --git a/apps/web/lib/chat.ts b/apps/web/lib/chat.ts
+index 8915b78..d9a9a00 100644
+--- a/apps/web/lib/chat.ts
++++ b/apps/web/lib/chat.ts
+@@ -31,6 +31,8 @@ export interface ChatTurn {
+   user: ChatMessage;
+   assistant: ChatMessage;
+   context: { tokens: number; dropped: number; summarized: number };
++  /** Connector tools the assistant called for this reply, in order (may repeat). */
++  tools_used?: string[];
+ }
+ 
+ const BASE = "/chat/sessions";
+-- 
+2.47.1.windows.2
+

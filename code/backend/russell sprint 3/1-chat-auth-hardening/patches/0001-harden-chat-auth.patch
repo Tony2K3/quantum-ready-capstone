@@ -1,0 +1,505 @@
+From 48108183eb1ccdb988f13a75300aca565f96c279 Mon Sep 17 00:00:00 2001
+From: russell habib <russell.p.habib@gmail.com>
+Date: Sat, 5 Dec 2026 13:51:27 -0800
+Subject: [PATCH] Harden chat auth: fail closed and check sessions in the chat
+ backend
+
+- Fail closed: CHAT_ENV now defaults to production. Outside
+  development/test the chat backend refuses to start without a JWT
+  secret, with one under 32 characters, with apps/api's published
+  development key, or with CHAT_AUTH_PROVIDER=dev. Auth is configured
+  before the DB pool starts, so a refused config exits instead of hanging.
+- Session check: after verifying the JWT signature locally, the backend
+  asks apps/api's GET /v1/me (token as the session cookie) on every
+  request. Revoked sessions get 401 and users without ai:invoke get 403,
+  even when calling decision-cortex directly instead of through apps/web.
+  Forged tokens are rejected before any API call.
+- Default local URLs use 127.0.0.1 instead of localhost, which can add
+  seconds per connection on Windows.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ DEVELOPER_GUIDE.md                           |  3 +-
+ apps/decision-cortex/README.md               | 39 +++-----
+ apps/decision-cortex/src/chat/app.py         |  5 +-
+ apps/decision-cortex/src/chat/auth.py        | 90 +++++++++++++-----
+ apps/decision-cortex/src/chat/config.py      | 21 ++++-
+ apps/decision-cortex/tests/chat/test_auth.py | 98 ++++++++++++++++++--
+ apps/decision-cortex/tests/chat/test_chat.py |  2 +
+ 7 files changed, 198 insertions(+), 60 deletions(-)
+
+diff --git a/DEVELOPER_GUIDE.md b/DEVELOPER_GUIDE.md
+index 90573cc..58ee0dc 100644
+--- a/DEVELOPER_GUIDE.md
++++ b/DEVELOPER_GUIDE.md
+@@ -67,7 +67,8 @@ source .venv/bin/activate
+ pytest
+ ruff check .
+ mypy src --ignore-missing-imports
+-python -m src.main
++CHAT_ENV=development python -m src.main   # chat backend; without CHAT_ENV it runs as production and needs a real JWT secret
++python -m src.main mcp                    # MCP connector server over stdio
+ ```
+ 
+ `apps/web` (Next.js) and `apps/api` (Fastify) are real, minimal, working
+diff --git a/apps/decision-cortex/README.md b/apps/decision-cortex/README.md
+index 3429af2..baaf625 100644
+--- a/apps/decision-cortex/README.md
++++ b/apps/decision-cortex/README.md
+@@ -10,7 +10,7 @@ simulator are still to come.
+ - **Deploys** to Render via `.github/workflows/deploy-staging.yml` /
+   `deploy-production.yml` (staging auto-deploys on merge to `main`,
+   production is manual-dispatch/tag-only — **no reviewer gate currently enforced**, see root README).
+-  The Render service must set `CHAT_ENV=production`, `CHAT_DATABASE_URL`, `CHAT_AUTH_JWT_SECRET` (same value as apps/api's `SESSION_JWT_SECRET`) and the `CHAT_LLM_*` vars below; the server listens on `$PORT`.
++  The Render service must set `CHAT_DATABASE_URL`, `CHAT_AUTH_JWT_SECRET` (same value as apps/api's `SESSION_JWT_SECRET`; the service refuses to start without it), `CHAT_AUTH_API_URL` (apps/api's URL, for the per-request session check) and the `CHAT_LLM_*` vars below; the server listens on `$PORT`.
+ - **CI:** linted with `ruff`, typechecked with `mypy`, tested with `pytest`
+   (see the `decision-cortex` job in `.github/workflows/ci.yml`).
+ - **Owner:** `@Sundeep-PV` (see `.github/CODEOWNERS`).
+@@ -214,12 +214,14 @@ Per-user chat sessions, conversation storage (PostgreSQL), and context-window ha
+ docker compose up -d --wait          # Postgres 16 on localhost:5432 (user/pass/db: chat)
+ python -m venv .venv
+ .venv\Scripts\pip install -r requirements.txt
+-rem Auth is JWT (see Auth). Locally both apps default to the same dev signing key,
+-rem so this works with no setup; set CHAT_AUTH_JWT_SECRET if apps/api uses another one.
++rem Local development only: without this the service runs as production and refuses
++rem to start without a real JWT secret. In development both apps default to the same
++rem dev signing key; set CHAT_AUTH_JWT_SECRET if apps/api uses another one.
++set CHAT_ENV=development
+ .venv\Scripts\python -m src.main     # or: uvicorn src.chat.app:app --reload
+ ```
+ 
+-Check http://localhost:8000/health (or `$PORT`). To poke the API without signing in through apps/web, run with `CHAT_AUTH_PROVIDER=dev`, where any bearer token works and is used as the user id:
++Check http://127.0.0.1:8000/health (or `$PORT`). Chat requests also need apps/api running (each one is checked with its `GET /v1/me`). To poke the API without signing in through apps/web, run with `CHAT_AUTH_PROVIDER=dev` (development only), where any bearer token works and is used as the user id:
+ 
+ ```
+ curl -X POST localhost:8000/api/sessions -H "Authorization: Bearer usr_dev" -H "Content-Type: application/json" -d "{}"
+@@ -231,7 +233,7 @@ Tests run against SQLite by default. To also run them against Postgres, point th
+ 
+ ```
+ docker compose exec postgres psql -U chat -d chat -c "CREATE DATABASE chat_test"
+-set CHAT_TEST_DATABASE_URL=postgresql://chat:chat@localhost:5432/chat_test
++set CHAT_TEST_DATABASE_URL=postgresql://chat:chat@127.0.0.1:5432/chat_test
+ .venv\Scripts\pytest
+ ```
+ 
+@@ -259,28 +261,15 @@ Browser --cookie--> apps/web /api/chat/* --GET /v1/me (cookie)--> apps/api
+                                          --Authorization: Bearer <jwt>--> decision-cortex   verifies JWT, user = sub
+ ```
+ 
+-The web proxy asks `apps/api` first, which catches sessions revoked before they expire (sign-out, password reset) and roles without the `ai:invoke` permission. The chat backend then verifies the token itself, so it never trusts the proxy blindly, and stores chats under `sub`. `CHAT_AUTH_PROVIDER` picks how:
++Both hops check the session. The web proxy asks `apps/api` before forwarding, and the chat backend checks again on its own, so calling decision-cortex directly gets no further than going through apps/web: the JWT's signature and expiry are verified locally (a forged token never costs an API call), then `GET /v1/me` with the token as the session cookie confirms the session hasn't been revoked (sign-out, password reset, idle timeout) and that the user has `ai:invoke` in their active organization. Chats are stored under `sub`. `CHAT_AUTH_PROVIDER` picks how:
+ 
+ | `CHAT_AUTH_PROVIDER` | Behaviour |
+ |---|---|
+-| `jwt` (default) | Verifies the HS256 signature with `CHAT_AUTH_JWT_SECRET` (falls back to `SESSION_JWT_SECRET`), which **must equal apps/api's `SESSION_JWT_SECRET`**. Header must be exactly `{"alg":"HS256","typ":"JWT"}`, signature compared in constant time, `sub`/`sid`/`jti` required, `exp` enforced. Any failure → 401. No network call. Unset secret: falls back to apps/api's development key, except with `CHAT_ENV=production`, where the service refuses to start (and requires ≥ 32 chars) |
+-| `api` | `GET {CHAT_AUTH_API_URL}/v1/me` with the token as the `qi_session` cookie. 200 → `user.id`; 401/403 → 401; unreachable, other status, or no `user.id` → 503. Also sees revoked sessions, at the cost of a call per request |
+-| `dev` | No check: the token is used as the user id. Local development and tests only — never expose a server in this mode |
++| `jwt` (default) | Verifies the HS256 signature with `CHAT_AUTH_JWT_SECRET` (falls back to `SESSION_JWT_SECRET`), which **must equal apps/api's `SESSION_JWT_SECRET`**. Header must be exactly `{"alg":"HS256","typ":"JWT"}`, signature compared in constant time, `sub`/`sid`/`jti` required, `exp` enforced; any failure → 401. Then the session check: revoked → 401, missing `CHAT_AUTH_REQUIRED_PERMISSION` → 403, apps/api unreachable → 503. `CHAT_AUTH_CHECK_SESSION=false` skips the check (not recommended: revoked tokens then work here until they expire, up to 12 h) |
++| `api` | Only the `GET /v1/me` session and permission check, no local signature check |
++| `dev` | No check: the token is used as the user id. Refused unless `CHAT_ENV=development` or `test` |
+ 
+-In `jwt` mode a revoked-but-unexpired token is still accepted if someone calls decision-cortex directly, bypassing apps/web. Keep the service private to apps/web (or use `api` mode) if that matters.
+-
+-### API
+-
+-`GET /health` is open. Every `/api/sessions` route needs `Authorization: Bearer <token>` (see [Auth](#auth)) and only sees that user's sessions; another user's session id returns 404.
+-
+-- `POST /api/sessions` creates a session
+-- `GET /api/sessions?status=active` lists sessions
+-- `GET /api/sessions/{id}` returns a session with its messages
+-- `PATCH /api/sessions/{id}` renames (`{"title": ...}`)
+-- `POST /api/sessions/{id}/close` closes a session
+-- `POST /api/sessions/{id}/reopen` makes a closed or expired session active again and restarts its idle clock
+-- `DELETE /api/sessions/{id}` deletes a session
+-- `POST /api/sessions/{id}/messages` sends `{"content": ...}` and returns the user message, the reply, and context stats (`tokens`, `summarized`, `dropped`). While a reply is being generated the session is locked: a second send returns 409 until the first finishes. The lock lives in the database, so it holds across server processes, and it lapses on its own if a worker dies mid-reply.
++**Fails closed.** `CHAT_ENV` defaults to `production`. Outside `development`/`test` the service refuses to start without a JWT secret, with one shorter than 32 characters, with apps/api's published development key, or with `dev` auth. In development a missing secret falls back to apps/api's development key, with a warning.
+ 
+ ### Assistant tools (MCP connectors)
+ 
+@@ -299,7 +288,7 @@ Each request carries the system prompt plus the newest messages that fit `CHAT_C
+ 
+ ### Config (env vars)
+ 
+-`CHAT_DATABASE_URL` (default `postgresql://chat:chat@localhost:5432/chat`), `CHAT_SESSION_TTL_SECONDS` (default 24h idle, then expired), `CHAT_CONTEXT_MAX_TOKENS`, `CHAT_CONTEXT_RESERVED_FOR_REPLY` (also used as the reply's `max_tokens`), `CHAT_SUMMARY_MAX_TOKENS` (default 512), `CHAT_ENV` (`production` makes a missing/short JWT secret fatal), `CHAT_AUTH_PROVIDER` (`jwt`, `api` or `dev`), `CHAT_AUTH_JWT_SECRET` (or `SESSION_JWT_SECRET`), `CHAT_AUTH_SESSION_COOKIE` (default `qi_session`, for `api` mode), `CHAT_AUTH_API_URL` (default `http://localhost:3001`, apps/api's local port), `CHAT_AUTH_TIMEOUT_SECONDS` (default 5), `CHAT_SESSION_LOCK_SECONDS` (how long a reply lock can be held; default 4× the LLM timeout + 30s), `CHAT_SYSTEM_PROMPT` (defaults to the QuantumReady assistant prompt in `src/chat/config.py`), `CHAT_TOOLS` (`mcp` default, or `none`), `CHAT_MCP_TOOLS` (comma-separated allowlist; default the four read-only tools), `CHAT_TOOL_MAX_ROUNDS` (default 5), `CHAT_TOOL_RESULT_MAX_CHARS` (default 12000), `CHAT_TOOL_TIMEOUT_SECONDS` (default 30).
++`CHAT_DATABASE_URL` (default `postgresql://chat:chat@127.0.0.1:5432/chat`), `CHAT_SESSION_TTL_SECONDS` (default 24h idle, then expired), `CHAT_CONTEXT_MAX_TOKENS`, `CHAT_CONTEXT_RESERVED_FOR_REPLY` (also used as the reply's `max_tokens`), `CHAT_SUMMARY_MAX_TOKENS` (default 512), `CHAT_ENV` (default `production`; `development` or `test` for local work, see [Auth](#auth)), `CHAT_AUTH_PROVIDER` (`jwt`, `api` or `dev`), `CHAT_AUTH_JWT_SECRET` (or `SESSION_JWT_SECRET`), `CHAT_AUTH_CHECK_SESSION` (default `true`), `CHAT_AUTH_REQUIRED_PERMISSION` (default `ai:invoke`; empty disables), `CHAT_AUTH_SESSION_COOKIE` (default `qi_session`), `CHAT_AUTH_API_URL` (default `http://127.0.0.1:3001`, apps/api's local port), `CHAT_AUTH_TIMEOUT_SECONDS` (default 5), `CHAT_SESSION_LOCK_SECONDS` (how long a reply lock can be held; default 4× the LLM timeout + 30s), `CHAT_SYSTEM_PROMPT` (defaults to the QuantumReady assistant prompt in `src/chat/config.py`), `CHAT_TOOLS` (`mcp` default, or `none`), `CHAT_MCP_TOOLS` (comma-separated allowlist; default the four read-only tools), `CHAT_TOOL_MAX_ROUNDS` (default 5), `CHAT_TOOL_RESULT_MAX_CHARS` (default 12000), `CHAT_TOOL_TIMEOUT_SECONDS` (default 30).
+ 
+ ### Connecting an LLM
+ 
+@@ -333,4 +322,4 @@ Subclass `LLMProvider` (`src/chat/llm/base.py`) and implement `complete(messages
+ 
+ Also set `CHAT_CONTEXT_MAX_TOKENS` to the model's context window. A failed LLM call returns HTTP 502; the user's message stays saved.
+ 
+-Not done yet: streaming replies, accurate token counts (adapters use a ~4 chars/token estimate unless they override `count_tokens`), and caching the apps/web proxy's `/v1/me` check (one call per chat request).
++Not done yet: streaming replies, accurate token counts (adapters use a ~4 chars/token estimate unless they override `count_tokens`), and caching the `/v1/me` session checks (apps/web and decision-cortex each make one per chat request).
+diff --git a/apps/decision-cortex/src/chat/app.py b/apps/decision-cortex/src/chat/app.py
+index 258fbc6..3bacb01 100644
+--- a/apps/decision-cortex/src/chat/app.py
++++ b/apps/decision-cortex/src/chat/app.py
+@@ -10,9 +10,12 @@ from .sessions import SessionError, SessionService
+ from .storage import get_store
+ from .tools import get_toolbox
+ 
++# Auth first: a refused configuration (e.g. no JWT secret in production) must
++# stop the process before the database pool or tool loop start threads that
++# would keep it alive.
++auth = get_authenticator()
+ store = get_store()
+ service = SessionService(store, get_provider(), get_toolbox())
+-auth = get_authenticator()
+ 
+ 
+ @asynccontextmanager
+diff --git a/apps/decision-cortex/src/chat/auth.py b/apps/decision-cortex/src/chat/auth.py
+index e43d580..996957c 100644
+--- a/apps/decision-cortex/src/chat/auth.py
++++ b/apps/decision-cortex/src/chat/auth.py
+@@ -7,13 +7,18 @@ apps/web server reads that cookie and forwards it here as
+ CHAT_AUTH_PROVIDER picks one:
+ 
+   - "jwt" (default): verify the token locally with the secret apps/api signs
+-    it with (CHAT_AUTH_JWT_SECRET, or SESSION_JWT_SECRET). No network call. The
+-    user id is the `sub` claim.
+-  - "api": ask apps/api. GET {CHAT_AUTH_API_URL}/v1/me with the token as the
+-    session cookie; a 200 response's `user.id` is the user. Slower, but it also
+-    sees sessions revoked before their expiry (sign-out, password reset).
+-  - "dev": the token *is* the user id, unchecked. Local development and tests
+-    only; never expose a server running in this mode.
++    it with (CHAT_AUTH_JWT_SECRET, or SESSION_JWT_SECRET). Forged and expired
++    tokens are rejected here without a network call. Then, unless
++    CHAT_AUTH_CHECK_SESSION=false, apps/api's GET /v1/me confirms the session
++    is still live and has CHAT_AUTH_REQUIRED_PERMISSION (ai:invoke). The user
++    id is the `sub` claim, which must match the API's answer.
++  - "api": only ask apps/api's GET /v1/me (same session and permission check).
++  - "dev": the token *is* the user id, unchecked. Refused unless
++    CHAT_ENV=development or test.
++
++Outside development the service fails closed: it will not start without a
++real secret of at least 32 characters, and never with apps/api's published
++development key.
+ """
+ import base64
+ import binascii
+@@ -36,6 +41,9 @@ class AuthError(SessionError):
+         super().__init__(message, status_code)
+ 
+ 
++NO_PERMISSION = "Your role does not include the assistant in this organization"
++
++
+ class Authenticator:
+     def authenticate(self, token: str | None) -> str:
+         """The user id for this token; raises AuthError if there isn't one."""
+@@ -54,16 +62,22 @@ class JwtAuthenticator(Authenticator):
+     constant time, and every failure is the same 401.
+     """
+ 
+-    def __init__(self, secret: str, leeway_seconds: int = 0):
++    def __init__(self, secret: str, leeway_seconds: int = 0, session_check: "ApiAuthenticator | None" = None):
+         if not secret:
+             raise ValueError("JwtAuthenticator needs a secret")
+         self.secret = secret.encode()
+         self.leeway = leeway_seconds
++        self.session_check = session_check
+ 
+     def authenticate(self, token: str | None) -> str:
+         claims = self.verify(token) if token else None
+         if claims is None:
+             raise AuthError()
++        if self.session_check is not None:
++            assert token is not None
++            # Signature first, so a forged token never costs an API call.
++            if self.session_check.authenticate(token) != claims["sub"]:
++                raise AuthError()
+         return claims["sub"]
+ 
+     def verify(self, token: str) -> dict | None:
+@@ -106,9 +120,11 @@ class ApiAuthenticator(Authenticator):
+         timeout: float = 5,
+         client: httpx.Client | None = None,
+         cookie_name: str = "qi_session",
++        required_permission: str = "",
+     ):
+         self.url = base_url.rstrip("/") + "/v1/me"
+         self.cookie_name = cookie_name
++        self.required_permission = required_permission
+         self.client = client or httpx.Client(timeout=timeout)
+ 
+     def authenticate(self, token: str | None) -> str:
+@@ -131,12 +147,17 @@ class ApiAuthenticator(Authenticator):
+             log.warning("Auth check against %s returned HTTP %s", self.url, resp.status_code)
+             raise AuthError("Sign-in service unavailable", 503)
+         try:
+-            user_id = resp.json()["user"]["id"]
++            me = resp.json()
++            user_id = me["user"]["id"]
+         except (ValueError, KeyError, TypeError):
+-            user_id = None
++            me, user_id = {}, None
+         if not isinstance(user_id, str) or not user_id:
+             log.warning("Auth check against %s returned no user.id", self.url)
+             raise AuthError("Sign-in service unavailable", 503)
++        if self.required_permission:
++            permissions = me.get("permissions") if isinstance(me, dict) else None
++            if not isinstance(permissions, list) or self.required_permission not in permissions:
++                raise AuthError(NO_PERMISSION, 403)
+         return user_id
+ 
+ 
+@@ -149,23 +170,46 @@ class DevAuthenticator(Authenticator):
+         return token
+ 
+ 
+-def get_authenticator() -> Authenticator:
+-    if config.AUTH_PROVIDER == "jwt":
+-        secret = config.AUTH_JWT_SECRET
++def _jwt_secret() -> str:
++    secret = config.AUTH_JWT_SECRET
++    if config.is_dev():
+         if not secret:
+-            if config.ENV == "production":
+-                raise ValueError(
+-                    "CHAT_AUTH_JWT_SECRET (or SESSION_JWT_SECRET) is required in production: "
+-                    "set it to apps/api's SESSION_JWT_SECRET"
+-                )
+             log.warning("No CHAT_AUTH_JWT_SECRET set; using apps/api's development-only signing key")
+-            secret = config.DEV_JWT_SECRET
+-        elif config.ENV == "production" and len(secret) < 32:
+-            raise ValueError("CHAT_AUTH_JWT_SECRET must be at least 32 characters in production")
+-        return JwtAuthenticator(secret)
++            return config.DEV_JWT_SECRET
++        return secret
++    # Production: fail closed rather than accept tokens anyone could mint.
++    if not secret:
++        raise ValueError(
++            "CHAT_AUTH_JWT_SECRET (or SESSION_JWT_SECRET) is required: set it to apps/api's "
++            "SESSION_JWT_SECRET, or set CHAT_ENV=development for local development"
++        )
++    if secret == config.DEV_JWT_SECRET:
++        raise ValueError("CHAT_AUTH_JWT_SECRET is apps/api's published development key; use a real secret")
++    if len(secret) < 32:
++        raise ValueError("CHAT_AUTH_JWT_SECRET must be at least 32 characters")
++    return secret
++
++
++def _api_authenticator() -> ApiAuthenticator:
++    return ApiAuthenticator(
++        config.AUTH_API_URL,
++        config.AUTH_TIMEOUT_SECONDS,
++        cookie_name=config.AUTH_SESSION_COOKIE,
++        required_permission=config.AUTH_REQUIRED_PERMISSION,
++    )
++
++
++def get_authenticator() -> Authenticator:
++    if config.AUTH_PROVIDER == "jwt":
++        check = _api_authenticator() if config.AUTH_CHECK_SESSION else None
++        if check is None:
++            log.warning("CHAT_AUTH_CHECK_SESSION is off: revoked sessions and permissions are not checked here")
++        return JwtAuthenticator(_jwt_secret(), session_check=check)
+     if config.AUTH_PROVIDER == "api":
+-        return ApiAuthenticator(config.AUTH_API_URL, config.AUTH_TIMEOUT_SECONDS, cookie_name=config.AUTH_SESSION_COOKIE)
++        return _api_authenticator()
+     if config.AUTH_PROVIDER == "dev":
++        if not config.is_dev():
++            raise ValueError("CHAT_AUTH_PROVIDER=dev is refused outside CHAT_ENV=development or test")
+         log.warning("CHAT_AUTH_PROVIDER=dev: requests are NOT authenticated; the bearer token is used as the user id")
+         return DevAuthenticator()
+     raise ValueError(f"Unknown CHAT_AUTH_PROVIDER {config.AUTH_PROVIDER!r}; choose 'jwt', 'api' or 'dev'")
+diff --git a/apps/decision-cortex/src/chat/config.py b/apps/decision-cortex/src/chat/config.py
+index 20dff9a..9e0f1c3 100644
+--- a/apps/decision-cortex/src/chat/config.py
++++ b/apps/decision-cortex/src/chat/config.py
+@@ -1,7 +1,8 @@
+ import os
+ 
+ # Storage. postgresql://... (default) or sqlite:///path/to/file.db
+-DATABASE_URL = os.getenv("CHAT_DATABASE_URL", "postgresql://chat:chat@localhost:5432/chat")
++# 127.0.0.1, not localhost: localhost can try IPv6 first and add seconds per connection.
++DATABASE_URL = os.getenv("CHAT_DATABASE_URL", "postgresql://chat:chat@127.0.0.1:5432/chat")
+ 
+ # Session lifecycle: sessions idle longer than this are marked expired.
+ SESSION_TTL_SECONDS = int(os.getenv("CHAT_SESSION_TTL_SECONDS", str(60 * 60 * 24)))
+@@ -12,8 +13,14 @@ CONTEXT_RESERVED_FOR_REPLY = int(os.getenv("CHAT_CONTEXT_RESERVED_FOR_REPLY", "1
+ # Messages that no longer fit are folded into a running summary capped at this size.
+ SUMMARY_MAX_TOKENS = int(os.getenv("CHAT_SUMMARY_MAX_TOKENS", "512"))
+ 
+-# "production" makes a missing JWT secret a startup error instead of a fallback.
+-ENV = os.getenv("CHAT_ENV", "development")
++# Fails closed: anything but "development" or "test" is treated as production,
++# which refuses to start without a real JWT secret and refuses CHAT_AUTH_PROVIDER=dev.
++# Local development sets CHAT_ENV=development.
++ENV = os.getenv("CHAT_ENV", "production")
++
++
++def is_dev() -> bool:
++    return ENV in ("development", "test")
+ 
+ # Auth: apps/api signs the session JWT; this service verifies it (see auth.py).
+ # "jwt" (default), "api" (ask apps/api's GET /v1/me) or "dev" (unauthenticated, local only).
+@@ -22,9 +29,15 @@ AUTH_PROVIDER = os.getenv("CHAT_AUTH_PROVIDER", "jwt")
+ AUTH_JWT_SECRET = os.getenv("CHAT_AUTH_JWT_SECRET") or os.getenv("SESSION_JWT_SECRET", "")
+ # apps/api's development-only default, so a local checkout works with no setup.
+ DEV_JWT_SECRET = "development-only-session-signing-key-change-me"
+-AUTH_API_URL = os.getenv("CHAT_AUTH_API_URL", "http://localhost:3001")
++AUTH_API_URL = os.getenv("CHAT_AUTH_API_URL", "http://127.0.0.1:3001")
+ AUTH_SESSION_COOKIE = os.getenv("CHAT_AUTH_SESSION_COOKIE", "qi_session")
+ AUTH_TIMEOUT_SECONDS = float(os.getenv("CHAT_AUTH_TIMEOUT_SECONDS", "5"))
++# In jwt mode, also ask apps/api (GET /v1/me) on every request, so a session
++# revoked before it expires (sign-out, password reset) stops working here too,
++# even for a caller that bypasses apps/web.
++AUTH_CHECK_SESSION = os.getenv("CHAT_AUTH_CHECK_SESSION", "true").lower() not in ("0", "false", "no", "off")
++# The permission a user needs in their active organization. Empty disables the check.
++AUTH_REQUIRED_PERMISSION = os.getenv("CHAT_AUTH_REQUIRED_PERMISSION", "ai:invoke")
+ 
+ DEFAULT_SYSTEM_PROMPT = """\
+ You are the QuantumReady Assistant, the AI assistant for QuantumReady, a \
+diff --git a/apps/decision-cortex/tests/chat/test_auth.py b/apps/decision-cortex/tests/chat/test_auth.py
+index cc8c65c..e92f875 100644
+--- a/apps/decision-cortex/tests/chat/test_auth.py
++++ b/apps/decision-cortex/tests/chat/test_auth.py
+@@ -140,30 +140,116 @@ def test_dev_auth_uses_token_as_user_id():
+ 
+ 
+ def test_provider_selection(monkeypatch):
++    monkeypatch.setattr(config, "ENV", "production")
+     monkeypatch.setattr(config, "AUTH_PROVIDER", "jwt")
+     monkeypatch.setattr(config, "AUTH_JWT_SECRET", SECRET)
+-    assert isinstance(get_authenticator(), JwtAuthenticator)
++    auth = get_authenticator()
++    assert isinstance(auth, JwtAuthenticator)
++    assert isinstance(auth.session_check, ApiAuthenticator)  # sessions are checked by default
++    assert auth.session_check.required_permission == "ai:invoke"
++    monkeypatch.setattr(config, "AUTH_CHECK_SESSION", False)
++    assert get_authenticator().session_check is None
+     monkeypatch.setattr(config, "AUTH_PROVIDER", "api")
+     assert isinstance(get_authenticator(), ApiAuthenticator)
+-    monkeypatch.setattr(config, "AUTH_PROVIDER", "dev")
+-    assert isinstance(get_authenticator(), DevAuthenticator)
+     monkeypatch.setattr(config, "AUTH_PROVIDER", "nope")
+     with pytest.raises(ValueError):
+         get_authenticator()
+ 
+ 
+-def test_jwt_secret_falls_back_to_dev_key_outside_production(monkeypatch):
++def test_production_is_the_default_env():
++    import importlib
++    import os
++
++    if "CHAT_ENV" in os.environ:
++        pytest.skip("CHAT_ENV is set in this environment")
++    fresh = importlib.reload(config)
++    try:
++        assert fresh.ENV == "production" and not fresh.is_dev()
++    finally:
++        importlib.reload(config)
++
++
++def test_dev_auth_only_in_development(monkeypatch):
++    monkeypatch.setattr(config, "AUTH_PROVIDER", "dev")
++    monkeypatch.setattr(config, "ENV", "production")
++    with pytest.raises(ValueError):
++        get_authenticator()
++    monkeypatch.setattr(config, "ENV", "development")
++    assert isinstance(get_authenticator(), DevAuthenticator)
++
++
++def test_jwt_secret_falls_back_to_dev_key_in_development(monkeypatch):
+     monkeypatch.setattr(config, "AUTH_PROVIDER", "jwt")
++    monkeypatch.setattr(config, "AUTH_CHECK_SESSION", False)
+     monkeypatch.setattr(config, "AUTH_JWT_SECRET", "")
+     monkeypatch.setattr(config, "ENV", "development")
+     auth = get_authenticator()
+     assert auth.authenticate(make_jwt(secret=config.DEV_JWT_SECRET)) == "usr_123"
+ 
+ 
+-@pytest.mark.parametrize("secret", ["", "too-short"])
+-def test_jwt_secret_is_required_in_production(monkeypatch, secret):
++@pytest.mark.parametrize("secret", ["", "too-short", "development-only-session-signing-key-change-me"])
++def test_production_refuses_missing_short_or_published_secrets(monkeypatch, secret):
+     monkeypatch.setattr(config, "AUTH_PROVIDER", "jwt")
+     monkeypatch.setattr(config, "AUTH_JWT_SECRET", secret)
+     monkeypatch.setattr(config, "ENV", "production")
+     with pytest.raises(ValueError):
+         get_authenticator()
++
++
++# --- jwt + apps/api session check ----------------------------------------------------
++
++def me_handler(seen, status=200, user_id="usr_123", permissions=("ai:invoke",)):
++    def handler(request):
++        seen.append(request)
++        if status != 200:
++            return httpx.Response(status)
++        return httpx.Response(200, json={"user": {"id": user_id}, "permissions": list(permissions)})
++    return handler
++
++
++def checked_jwt(handler):
++    client = httpx.Client(transport=httpx.MockTransport(handler))
++    check = ApiAuthenticator("http://api.test", client=client, required_permission="ai:invoke")
++    return JwtAuthenticator(SECRET, session_check=check)
++
++
++def test_session_check_accepts_a_live_session():
++    seen = []
++    token = make_jwt()
++    assert checked_jwt(me_handler(seen)).authenticate(token) == "usr_123"
++    assert seen[0].headers["cookie"] == f"qi_session={token}"
++
++
++def test_session_check_rejects_a_revoked_session():
++    with pytest.raises(AuthError) as e:
++        checked_jwt(me_handler([], status=401)).authenticate(make_jwt())
++    assert e.value.status_code == 401
++
++
++def test_session_check_requires_the_permission():
++    with pytest.raises(AuthError) as e:
++        checked_jwt(me_handler([], permissions=["org:read"])).authenticate(make_jwt())
++    assert e.value.status_code == 403
++
++
++def test_session_check_rejects_a_token_for_someone_else():
++    with pytest.raises(AuthError) as e:
++        checked_jwt(me_handler([], user_id="usr_other")).authenticate(make_jwt())
++    assert e.value.status_code == 401
++
++
++def test_forged_token_never_reaches_the_api():
++    def handler(_):
++        raise AssertionError("a forged token should be rejected before asking apps/api")
++
++    with pytest.raises(AuthError):
++        checked_jwt(handler).authenticate(make_jwt(secret="x" * 40))
++
++
++def test_session_check_api_down_is_503():
++    def handler(request):
++        raise httpx.ConnectError("refused", request=request)
++
++    with pytest.raises(AuthError) as e:
++        checked_jwt(handler).authenticate(make_jwt())
++    assert e.value.status_code == 503
+diff --git a/apps/decision-cortex/tests/chat/test_chat.py b/apps/decision-cortex/tests/chat/test_chat.py
+index 2d47633..4a162cf 100644
+--- a/apps/decision-cortex/tests/chat/test_chat.py
++++ b/apps/decision-cortex/tests/chat/test_chat.py
+@@ -148,6 +148,7 @@ def test_users_only_see_their_own_sessions(service, user):
+ def test_api_requires_sign_in(tmp_path, monkeypatch):
+     monkeypatch.setattr(config, "DATABASE_URL", f"sqlite:///{tmp_path / 'api.db'}")
+     monkeypatch.setattr(config, "AUTH_PROVIDER", "dev")
++    monkeypatch.setattr(config, "ENV", "development")
+     main = importlib.reload(importlib.import_module("src.chat.app"))
+     with TestClient(main.app) as client:
+         assert client.get("/health").json()["status"] == "ok"
+@@ -183,6 +184,7 @@ def test_api_accepts_apps_api_session_jwt(tmp_path, monkeypatch):
+     monkeypatch.setattr(config, "DATABASE_URL", f"sqlite:///{tmp_path / 'api.db'}")
+     monkeypatch.setattr(config, "AUTH_PROVIDER", "jwt")
+     monkeypatch.setattr(config, "AUTH_JWT_SECRET", secret)
++    monkeypatch.setattr(config, "AUTH_CHECK_SESSION", False)  # signature checks only; no apps/api here
+     main = importlib.reload(importlib.import_module("src.chat.app"))
+     with TestClient(main.app) as client:
+         mine = {"Authorization": f"Bearer {make_jwt({'sub': 'usr_a'})}"}
+-- 
+2.47.1.windows.2
+
